@@ -1,0 +1,9 @@
+pyrofork==2.3.41
+TgCrypto==1.2.5
+motor==3.6.0
+pymongo==4.9.2
+aiohttp==3.10.10
+aiofiles==24.1.0
+hachoir==3.3.0
+Pillow==10.4.0
+dnspython==2.7.0
