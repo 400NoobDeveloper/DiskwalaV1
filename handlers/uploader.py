@@ -696,10 +696,10 @@ async def on_link(bot, message):
     text = message.text or message.caption or ""
     source, url = resolver.is_supported(text)
     if url is None:
-        await message.reply_text("Send me a Terabox or Diskwala link to download.", parse_mode=PM)
+        await message.reply_text("Send me a Terabox link or a direct file link to download.", parse_mode=PM)
         return
     if source is None:
-        await message.reply_text("This link is not supported. I only support Terabox and Diskwala links.", parse_mode=PM)
+        await message.reply_text("This link is not supported. Send a Terabox link or a direct http or https file link.", parse_mode=PM)
         return
     await dbmain.add_user(user.id, user.first_name or "")
     if not await is_member(bot, user.id):

@@ -40,12 +40,12 @@ WAIT_TIMEOUT = 300          # seconds the bot waits for the admin to send a valu
 HELP_PAGES = {
     "main": (
         "Help\n\n"
-        "This bot downloads files from Terabox and Diskwala links and sends them to you here.\n"
+        "This bot downloads files from Terabox links and direct file links and sends them to you here.\n"
         "Choose a topic below."
     ),
     "use": (
         "How to use\n\n"
-        "1. Copy a Terabox or Diskwala link.\n"
+        "1. Copy a Terabox link or a direct file link.\n"
         "2. Send it to this bot in private chat.\n"
         "3. Wait. The bot downloads each file and sends it here.\n\n"
         "Folders are sent file by file. You can stop with the Cancel button.\n"
@@ -55,8 +55,11 @@ HELP_PAGES = {
         "Supported links\n\n"
         "Terabox: terabox.com, teraboxapp.com, 1024terabox.com, 1024tera.com, "
         "terabox.app, nephobox.com, teraboxlink.com\n"
-        "Diskwala: diskwala.com\n\n"
-        "Single files and folders (with subfolders) work. Other sites are not supported."
+        "Direct links: any public http or https link that opens the file itself "
+        "(not a web page). Private and internal addresses are blocked.\n"
+        "Diskwala: files are downloaded only inside the Diskwala app. If you send a Diskwala link, "
+        "the bot shows the file details and tells you to open it in the app.\n\n"
+        "Terabox single files and folders (with subfolders) work."
     ),
     "types": (
         "File types\n\n"
@@ -132,7 +135,7 @@ def wait_active(user_id):
 def _show_value(code, value):
     if not value:
         return "not set"
-    _, _, secret=[REDACTED_PASSWORD]
+    _, _, secret = KEYS[code]
     return toolkits.mask_secret(value) if secret else str(value)
 
 

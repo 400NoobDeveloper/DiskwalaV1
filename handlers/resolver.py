@@ -1,7 +1,7 @@
 """
 handlers/resolver.py
 
-Turns a Terabox or Diskwala link into a list of file items.
+Turns a Terabox link, a Diskwala link or a direct file link into a list of file items.
 
 Item format (dict):
   name     - clean file name
@@ -10,8 +10,15 @@ Item format (dict):
   headers  - headers the downloader must send
   media    - "video", "audio", "image" or "document"
   folder   - relative folder path inside a shared folder ("" for root)
-  source   - "terabox" or "diskwala"
+  source   - "terabox" or "direct"
   ref      - data needed by refresh_url() to get a fresh url
+
+Diskwala links: Diskwala keeps the download inside its own app, so the bot does not
+download them. It shows the file details (type, size, uploader) and asks the user to
+open the link in the Diskwala app.
+
+Direct links: any public http or https link that points straight to a file.
+Private and internal addresses are blocked.
 
 Public functions:
   is_supported(text) -> (source or None, url or None)
@@ -20,9 +27,12 @@ Public functions:
   check_terabox_cookie(cookie_text) -> (True or False, message)
 """
 
+import asyncio
+import ipaddress
 import logging
 import re
-from urllib.parse import parse_qs, quote, unquote, urlparse
+import socket
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import aiohttp
 
@@ -50,29 +60,19 @@ DISKWALA_DOMAINS = (
 )
 
 # ===========================================================================
-# DISKWALA API CONSTANTS  -  FILL THESE WITH THE REAL VALUES
-# Nothing here is guessed. While DISKWALA_BASE_URL is None, Diskwala links
-# get a clear "not set up yet" message.
+# DISKWALA CONSTANTS
+# Public page data that the Diskwala share page itself loads without a login.
+# Unofficial and may change. Only file details come from it, never a download link.
 # ===========================================================================
 
-DISKWALA_BASE_URL = None            # example form only: "https://api.example.com"
-DISKWALA_FILE_ENDPOINT = None       # path for a single file, with {id}
-DISKWALA_FOLDER_ENDPOINT = None     # path for a folder listing, with {id}
-DISKWALA_AUTH_HEADER = None         # header name that carries the API key
-DISKWALA_AUTH_PREFIX = ""           # text before the key, for example "Bearer "
-DISKWALA_ID_REGEX = None            # regex with one group that pulls the id from a link
+DISKWALA_INFO_URL = "https://udapi.diskwala.com/api/v1/file/temp_info"
+DISKWALA_ID_REGEX = r"/app/([A-Za-z0-9]+)"
 
-# Response field names
-DISKWALA_FIELD_LIST = None          # field holding the list of children in a folder
-DISKWALA_FIELD_NAME = None          # file name
-DISKWALA_FIELD_SIZE = None          # size in bytes
-DISKWALA_FIELD_URL = None           # direct download url
-DISKWALA_FIELD_ID = None            # file or folder id
-DISKWALA_FIELD_IS_FOLDER = None     # true when the entry is a folder
-DISKWALA_FIELD_DATA = None          # wrapper object around the payload, or None
+# ===========================================================================
+# DIRECT LINK CONSTANTS
+# ===========================================================================
 
-# Extra headers the Diskwala direct url needs (Referer, etc.), if any
-DISKWALA_DOWNLOAD_HEADERS = {}
+DIRECT_MAX_REDIRECTS = 5
 
 # ===========================================================================
 # TERABOX CONSTANTS (unofficial web endpoints, may change)
@@ -122,12 +122,14 @@ def _host_matches(host, domains):
 
 
 def source_of(url):
-    host = urlparse(url).netloc
-    if _host_matches(host, TERABOX_DOMAINS):
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        return None
+    if _host_matches(parsed.hostname, TERABOX_DOMAINS):
         return "terabox"
-    if _host_matches(host, DISKWALA_DOMAINS):
+    if _host_matches(parsed.hostname, DISKWALA_DOMAINS):
         return "diskwala"
-    return None
+    return "direct"
 
 
 def is_supported(text):
@@ -352,99 +354,156 @@ async def check_terabox_cookie(cookie_text):
 
 
 # ===========================================================================
-# Diskwala (uses only the constants above)
+# Diskwala (details only, the download stays inside the Diskwala app)
 # ===========================================================================
 
-def _dw_ready():
-    needed = (DISKWALA_BASE_URL, DISKWALA_FILE_ENDPOINT, DISKWALA_AUTH_HEADER,
-              DISKWALA_ID_REGEX, DISKWALA_FIELD_NAME, DISKWALA_FIELD_URL)
-    return all(needed)
-
-
-def _dw_unwrap(data):
-    if DISKWALA_FIELD_DATA and isinstance(data, dict):
-        return data.get(DISKWALA_FIELD_DATA, data)
-    return data
-
-
-async def _dw_get(session, endpoint, file_id, api_key):
-    headers = {DISKWALA_AUTH_HEADER: DISKWALA_AUTH_PREFIX + api_key}
-    url = DISKWALA_BASE_URL + endpoint.format(id=quote(file_id, safe=""))
-    async with session.get(url, headers=headers) as resp:
-        if resp.status in (401, 403):
-            raise ResolveError("Diskwala API key is not valid. Please tell the bot admin.")
-        if resp.status >= 400:
-            raise ResolveError("Diskwala could not open this link (HTTP " + str(resp.status) + ").")
-        try:
-            return _dw_unwrap(await resp.json(content_type=None))
-        except Exception:
-            raise ResolveError("Diskwala gave an unreadable answer.")
-
-
-def _dw_entry_item(entry, rel, file_id):
-    return _item(
-        name=entry.get(DISKWALA_FIELD_NAME) or "file",
-        size=entry.get(DISKWALA_FIELD_SIZE) if DISKWALA_FIELD_SIZE else 0,
-        url=entry.get(DISKWALA_FIELD_URL),
-        headers=dict(DISKWALA_DOWNLOAD_HEADERS),
-        source="diskwala",
-        folder=rel,
-        ref={"id": file_id},
-    )
-
-
-async def _dw_walk(session, api_key, folder_id, rel, depth, out):
-    if depth > TERABOX_MAX_DEPTH or not DISKWALA_FOLDER_ENDPOINT:
-        return
-    data = await _dw_get(session, DISKWALA_FOLDER_ENDPOINT, folder_id, api_key)
-    children = data.get(DISKWALA_FIELD_LIST) if DISKWALA_FIELD_LIST else None
-    for entry in children or []:
-        entry_id = str(entry.get(DISKWALA_FIELD_ID, ""))
-        name = entry.get(DISKWALA_FIELD_NAME) or "folder"
-        if DISKWALA_FIELD_IS_FOLDER and entry.get(DISKWALA_FIELD_IS_FOLDER):
-            sub_rel = (rel + "/" + name) if rel else name
-            await _dw_walk(session, api_key, entry_id, sub_rel, depth + 1, out)
-        elif entry.get(DISKWALA_FIELD_URL):
-            out.append(_dw_entry_item(entry, rel, entry_id))
-
-
 async def _resolve_diskwala(url):
-    if not _dw_ready():
-        raise ResolveError("Diskwala support is not set up yet. Please try later.")
-    api_key = await dbmain.get_bot_setting("diskwala_api")
-    if not api_key:
-        raise ResolveError("Diskwala is not set up by the admin yet. Please try later.")
-    match = re.search(DISKWALA_ID_REGEX, unquote(url))
+    match = re.search(DISKWALA_ID_REGEX, unquote(urlparse(url).path))
     if not match:
-        raise ResolveError("This Diskwala link is not valid.")
+        raise ResolveError(
+            "This Diskwala link is not supported. Send a file link that looks like diskwala.com/app/..."
+        )
     file_id = match.group(1)
 
-    out = []
     async with aiohttp.ClientSession(timeout=TIMEOUT) as session:
-        data = await _dw_get(session, DISKWALA_FILE_ENDPOINT, file_id, api_key)
-        is_folder = bool(DISKWALA_FIELD_IS_FOLDER and data.get(DISKWALA_FIELD_IS_FOLDER))
-        if is_folder:
-            await _dw_walk(session, api_key, file_id, "", 0, out)
-        elif data.get(DISKWALA_FIELD_URL):
-            out.append(_dw_entry_item(data, "", file_id))
-    return out
+        async with session.post(
+            DISKWALA_INFO_URL, json={"id": file_id}, headers={"User-Agent": USER_AGENT}
+        ) as resp:
+            if resp.status == 404:
+                raise ResolveError("This Diskwala file was not found. It may have been deleted.")
+            if resp.status >= 400:
+                raise ResolveError("Diskwala could not open this link (HTTP " + str(resp.status) + "). Try later.")
+            try:
+                data = await resp.json(content_type=None)
+            except Exception:
+                raise ResolveError("Diskwala gave an unreadable answer. Try later.")
+
+    data = data if isinstance(data, dict) else {}
+    info = data.get("fileInfo") or {}
+    uploader = data.get("uploader") or {}
+
+    lines = [
+        "Diskwala files can only be downloaded inside the Diskwala app, so I cannot download this file for you.",
+        "",
+    ]
+    if info.get("type"):
+        lines.append("Type: " + str(info["type"]))
+    try:
+        size = int(info.get("size") or 0)
+    except (TypeError, ValueError):
+        size = 0
+    if size:
+        lines.append("Size: " + toolkits.human_size(size))
+    if uploader.get("name"):
+        lines.append("Uploaded by: " + str(uploader["name"]))
+    lines.append("")
+    lines.append("Open this link in the Diskwala app and tap Download:")
+    lines.append(url)
+    raise ResolveError("\n".join(lines))
 
 
-async def _refresh_diskwala(item):
-    if not _dw_ready():
-        return None
-    api_key = await dbmain.get_bot_setting("diskwala_api")
-    file_id = (item.get("ref") or {}).get("id")
-    if not api_key or not file_id:
-        return None
+# ===========================================================================
+# Direct links
+# ===========================================================================
+
+def _ip_is_public(ip_text):
+    try:
+        ip = ipaddress.ip_address(ip_text.split("%")[0])
+    except ValueError:
+        return False
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_global
+
+
+async def _check_public_host(url):
+    """Block private, loopback, link-local and other internal addresses."""
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise ResolveError("This link is not valid.")
+    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    loop = asyncio.get_running_loop()
+    try:
+        infos = await loop.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
+    except OSError:
+        raise ResolveError("I could not find this website.")
+    if not infos:
+        raise ResolveError("I could not find this website.")
+    for info in infos:
+        if not _ip_is_public(info[4][0]):
+            raise ResolveError("This link points to a private address and is not allowed.")
+
+
+def _name_from_headers(headers, final_url):
+    disposition = headers.get("content-disposition", "")
+    match = re.search(r"filename\*\s*=\s*[A-Za-z0-9-]+''([^;]+)", disposition)
+    if match:
+        return unquote(match.group(1).strip().strip('"'))
+    match = re.search(r'filename\s*=\s*"?([^";]+)"?', disposition)
+    if match:
+        return match.group(1).strip()
+    last = unquote(urlparse(final_url).path.rsplit("/", 1)[-1])
+    return last or "file"
+
+
+async def _probe_direct(session, url):
+    """Follow redirects by hand so every hop is checked. Returns (final_url, status, headers)."""
+    current = url
+    for _ in range(DIRECT_MAX_REDIRECTS + 1):
+        await _check_public_host(current)
+        request_headers = {
+            "User-Agent": USER_AGENT,
+            "Range": "bytes=0-0",
+            "Accept-Encoding": "identity",
+        }
+        async with session.get(current, headers=request_headers, allow_redirects=False) as resp:
+            if resp.status in (301, 302, 303, 307, 308):
+                location = resp.headers.get("Location")
+                if not location:
+                    raise ResolveError("This link redirects to nowhere.")
+                current = urljoin(current, location)
+                continue
+            if resp.status in (401, 403):
+                raise ResolveError("This site did not allow the download (HTTP " + str(resp.status)
+                                   + "). The link may need a login.")
+            if resp.status == 404:
+                raise ResolveError("File not found at this link.")
+            if resp.status >= 400:
+                raise ResolveError("This site gave an error (HTTP " + str(resp.status) + ").")
+            headers = {k.lower(): v for k, v in resp.headers.items()}
+            return current, resp.status, headers
+    raise ResolveError("This link redirects too many times.")
+
+
+async def _resolve_direct(url):
     async with aiohttp.ClientSession(timeout=TIMEOUT) as session:
-        data = await _dw_get(session, DISKWALA_FILE_ENDPOINT, file_id, api_key)
-    new_url = data.get(DISKWALA_FIELD_URL)
-    if not new_url:
-        return None
-    fresh = dict(item)
-    fresh["url"] = new_url
-    return fresh
+        final_url, status, headers = await _probe_direct(session, url)
+
+    ctype = headers.get("content-type", "").split(";")[0].strip().lower()
+    if ctype in ("text/html", "application/xhtml+xml"):
+        raise ResolveError("This looks like a web page, not a file. Send a direct link to the file itself.")
+
+    size = 0
+    match = re.search(r"/(\d+)\s*$", headers.get("content-range", ""))
+    if match:
+        size = int(match.group(1))
+    elif status == 200:
+        try:
+            size = int(headers.get("content-length") or 0)
+        except ValueError:
+            size = 0
+
+    name = _name_from_headers(headers, final_url)
+    return [_item(
+        name=name,
+        size=size,
+        url=final_url,
+        headers={"User-Agent": USER_AGENT},
+        source="direct",
+        folder="",
+        ref={},
+        content_type=ctype,
+    )]
 
 
 # ===========================================================================
@@ -454,12 +513,14 @@ async def _refresh_diskwala(item):
 async def resolve(url):
     source = source_of(url)
     if source is None:
-        raise ResolveError("This link is not supported. Send a Terabox or Diskwala link.")
+        raise ResolveError("This link is not supported. Send a Terabox link or a direct file link.")
     try:
         if source == "terabox":
             items = await _resolve_terabox(url)
-        else:
+        elif source == "diskwala":
             items = await _resolve_diskwala(url)
+        else:
+            items = await _resolve_direct(url)
     except ResolveError:
         raise
     except (aiohttp.ClientError, TimeoutError) as exc:
@@ -474,8 +535,6 @@ async def refresh_url(item):
     try:
         if item.get("source") == "terabox":
             return await _refresh_terabox(item)
-        if item.get("source") == "diskwala":
-            return await _refresh_diskwala(item)
     except CookieExpired:
         raise
     except Exception as exc:
