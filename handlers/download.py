@@ -18,15 +18,26 @@ Main functions:
 5 seconds and once at the end.
 "cancel" is an asyncio.Event. When set, workers stop and the file is deleted.
 "refresh" is an async function refresh(item) -> item with a fresh url, or None.
+
+Network safety:
+  Every request goes through _open(). Redirects are followed by hand and every
+  hop is checked. Host names are resolved by _PublicResolver, which refuses
+  private, loopback, link-local and other non-public addresses at connect time.
+  A blocked link raises Blocked and is never retried.
 """
 
 import asyncio
+import ipaddress
 import logging
 import os
 import re
+import socket
+from urllib.parse import urljoin, urlparse
 
 import aiofiles
 import aiohttp
+from aiohttp.abc import AbstractResolver
+from aiohttp.resolver import DefaultResolver
 
 from handlers import toolkits
 
@@ -38,7 +49,11 @@ SEGMENT_MIN = 5 * 1024 * 1024       # segmented download only above about 5 MiB
 MAX_RETRY = 5
 RETRY_BASE_DELAY = 2                # seconds, grows with each attempt
 COPY_SIZE = 4 * 1024 * 1024         # local copy buffer for cut_part
+MAX_REDIRECTS = 5
 SPEED_CONNECTIONS = {"normal": 1, "fast": 8, "max": 16}
+REDIRECT_CODES = (301, 302, 303, 307, 308)
+
+BLOCKED_TEXT = "This link points to a private address and is not allowed."
 
 TIMEOUT = aiohttp.ClientTimeout(total=None, connect=30, sock_read=60)
 
@@ -47,6 +62,10 @@ _CONTENT_RANGE = re.compile(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", re.I)
 
 class DownloadError(Exception):
     pass
+
+
+class Blocked(DownloadError):
+    """The link points to a non-public address. Never retried."""
 
 
 class Cancelled(Exception):
@@ -65,9 +84,74 @@ class _Retry(Exception):
     """Internal: the url was refreshed, try the same chunk again."""
 
 
+class _BlockedOS(OSError):
+    """Internal: raised by the resolver so aiohttp wraps it in a connector error."""
+
+
 def connections_for(mode):
     return SPEED_CONNECTIONS.get(mode, 8)
 
+
+# ---------------------------------------------------------------------------
+# Address checks
+# ---------------------------------------------------------------------------
+
+def _ip_is_public(ip_text):
+    try:
+        ip = ipaddress.ip_address(str(ip_text).split("%")[0])
+    except ValueError:
+        return False
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_global
+
+
+class _PublicResolver(AbstractResolver):
+    """Resolves host names and refuses any answer with a non-public address."""
+
+    def __init__(self):
+        self._inner = DefaultResolver()
+
+    async def resolve(self, host, port=0, family=socket.AF_INET):
+        infos = await self._inner.resolve(host, port, family)
+        if not infos:
+            raise _BlockedOS("no address")
+        for info in infos:
+            if not _ip_is_public(info.get("host")):
+                raise _BlockedOS("non-public address")
+        return infos
+
+    async def close(self):
+        await self._inner.close()
+
+
+def _check_url(url):
+    """Scheme must be http or https. Literal IP hosts must be public."""
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise DownloadError("The file link is not a valid http or https link.")
+    host = parsed.hostname
+    try:
+        ipaddress.ip_address(host.split("%")[0])
+    except ValueError:
+        return                       # a name: checked by _PublicResolver
+    if not _ip_is_public(host):
+        raise Blocked(BLOCKED_TEXT)
+
+
+def _is_blocked_error(exc):
+    seen = 0
+    while exc is not None and seen < 5:
+        if isinstance(exc, _BlockedOS):
+            return True
+        exc = getattr(exc, "os_error", None) or exc.__cause__ or exc.__context__
+        seen += 1
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Session and requests
+# ---------------------------------------------------------------------------
 
 def _headers(item, extra=None):
     h = dict(item.get("headers") or {})
@@ -85,8 +169,56 @@ def _session(limit):
         force_close=False,
         enable_cleanup_closed=True,
         ttl_dns_cache=300,
+        resolver=_PublicResolver(),
     )
     return aiohttp.ClientSession(connector=connector, timeout=TIMEOUT, auto_decompress=False)
+
+
+class _open:
+    """
+    async with _open(session, "GET", url, headers) as resp:
+    Follows redirects by hand, checking every hop.
+    """
+
+    def __init__(self, session, method, url, headers):
+        self.session = session
+        self.method = method
+        self.url = url
+        self.headers = dict(headers)
+        self.resp = None
+
+    async def __aenter__(self):
+        url = self.url
+        headers = self.headers
+        for _ in range(MAX_REDIRECTS + 1):
+            _check_url(url)
+            try:
+                resp = await self.session.request(
+                    self.method, url, headers=headers, allow_redirects=False
+                )
+            except aiohttp.ClientConnectorError as exc:
+                if _is_blocked_error(exc):
+                    raise Blocked(BLOCKED_TEXT) from None
+                raise
+            if resp.status in REDIRECT_CODES:
+                location = resp.headers.get("Location", "")
+                resp.release()
+                if not location:
+                    raise DownloadError("The file server sent an empty redirect.")
+                new_url = urljoin(url, location)
+                if urlparse(new_url).netloc.lower() != urlparse(url).netloc.lower():
+                    headers = dict(headers)
+                    headers.pop("Authorization", None)
+                url = new_url
+                continue
+            self.resp = resp
+            return resp
+        raise DownloadError("The file server redirects too many times.")
+
+    async def __aexit__(self, exc_type, exc, tb):
+        if self.resp is not None:
+            self.resp.release()
+        return False
 
 
 def _check_status(status):
@@ -107,20 +239,21 @@ async def probe(item):
     result = {"size": int(item.get("size") or 0), "ranges": False, "content_type": ""}
     async with _session(1) as session:
         try:
-            async with session.head(item["url"], headers=_headers(item), allow_redirects=True) as resp:
+            async with _open(session, "HEAD", item["url"], _headers(item)) as resp:
                 if resp.status < 400:
                     length = resp.headers.get("Content-Length", "")
                     if length.isdigit() and int(length) > 0:
                         result["size"] = int(length)
                     result["content_type"] = resp.headers.get("Content-Type", "")
-        except (aiohttp.ClientError, asyncio.TimeoutError):
+        except Blocked:
+            raise
+        except (DownloadError, aiohttp.ClientError, asyncio.TimeoutError):
             pass
 
         # Range support is only trusted after a real 206 answer.
         try:
-            async with session.get(
-                item["url"], headers=_headers(item, {"Range": "bytes=0-0"}), allow_redirects=True
-            ) as resp:
+            async with _open(session, "GET", item["url"],
+                             _headers(item, {"Range": "bytes=0-0"})) as resp:
                 _check_status(resp.status)
                 if resp.status == 206:
                     match = _CONTENT_RANGE.search(resp.headers.get("Content-Range", ""))
@@ -133,7 +266,7 @@ async def probe(item):
                         result["size"] = int(length)
                 if not result["content_type"]:
                     result["content_type"] = resp.headers.get("Content-Type", "")
-        except (LinkExpired, Throttled):
+        except (Blocked, LinkExpired, Throttled):
             raise
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             if not result["size"]:
@@ -207,7 +340,7 @@ async def _fetch_chunk(session, state, fh, c_start, c_end, offset):
     headers = _headers(state.item, {"Range": "bytes={}-{}".format(c_start, c_end)})
     written = 0
     try:
-        async with session.get(state.item["url"], headers=headers, allow_redirects=True) as resp:
+        async with _open(session, "GET", state.item["url"], headers) as resp:
             _check_status(resp.status)
             if resp.status != 206:
                 raise DownloadError("Server ignored the byte range (HTTP " + str(resp.status) + ").")
@@ -245,15 +378,13 @@ async def _chunk_with_retry(session, state, fh, chunk):
         try:
             await _fetch_chunk(session, state, fh, c_start, c_end, offset)
             return True
-        except Cancelled:
+        except (Cancelled, Blocked, LinkExpired):
             raise
         except _Retry:
             continue
         except Throttled:
             state.lower_connections()
             attempt += 1
-        except LinkExpired:
-            raise
         except (DownloadError, aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
             log.info("Chunk %s retry %s: %s", c_start, attempt + 1, type(exc).__name__)
             attempt += 1
@@ -301,7 +432,7 @@ async def _segmented(state, path, start, end, connections):
                 task.cancel()
             raise
         for res in results:
-            if isinstance(res, (Cancelled, LinkExpired)):
+            if isinstance(res, (Cancelled, Blocked, LinkExpired)):
                 raise res
             if isinstance(res, BaseException):
                 raise DownloadError("Download worker failed: " + type(res).__name__)
@@ -338,9 +469,8 @@ async def _single(state, path, start, end, ranges):
         extra = {"Range": "bytes={}-{}".format(start, end)} if ranges else None
         try:
             async with _session(1) as session:
-                async with session.get(
-                    state.item["url"], headers=_headers(state.item, extra), allow_redirects=True
-                ) as resp:
+                async with _open(session, "GET", state.item["url"],
+                                 _headers(state.item, extra)) as resp:
                     _check_status(resp.status)
                     if ranges and resp.status != 206:
                         raise DownloadError("Server ignored the byte range.")
@@ -358,7 +488,7 @@ async def _single(state, path, start, end, ranges):
             if os.path.getsize(path) == length:
                 return
             raise DownloadError("Downloaded size does not match.")
-        except Cancelled:
+        except (Cancelled, Blocked):
             raise
         except LinkExpired:
             if not await state.renew(gen):
@@ -411,10 +541,6 @@ async def download(item, path, start, end, connections=8, ranges=False,
             except Exception:
                 pass
         return state.item
-    except Cancelled:
-        raise
-    except LinkExpired:
-        raise
     finally:
         ticker.cancel()
         if not ok:
