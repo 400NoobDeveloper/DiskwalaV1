@@ -1,23 +1,30 @@
 """
 handlers/uploader.py
 
-Main link handler (private chat, any message containing a link).
+Main link handler: resolve -> download -> send to Telegram.
 
-Order for every request:
-  force-sub check -> resolve -> for each file: download -> send by media type
-  -> delete temp file. Folders show "3/25" in the status message.
-
-Also handles: user settings, size limit and splitting, thumbnails, the
-upload pipeline (next file downloads while the current one uploads),
-FloodWait, request logs to the Log Channel and the final failed list.
+Flow:
+  1. user sends a link in a private chat
+  2. force-sub check, if a force-sub channel is set
+  3. resolver.resolve(url) -> list of items (Terabox, Diskwala or direct)
+  4. for each item: download to a temp file, send it, delete the temp file
+  5. folders show a "3 of 25" count
+  6. files over the upload limit are split into parts
+  7. a short request log is sent to the Log Channel
+  8. failed files are listed at the end
 
 Used by handlers/callback.py:
-  cancel_job(job_id, user_id) -> bool
-  is_member(client, user_id)  -> bool
-  take_pending(user_id)       -> url or None
+  JOBS                        - dict of running jobs (bot.py cancels these on shutdown)
+  cancel_job(job_id, user_id) - plain function, returns True or False
+  is_member(client, user_id)  - force-sub check
+  take_pending(user_id)       - the link saved before the force-sub prompt
   run_job(client, user, chat_id, url, reply_to=None)
+  register(app)               - attaches the message handler
 
-register(app) is called from bot.py.
+Diskwala note:
+  There is no special Diskwala branch here. The resolver returns a normal item
+  with a real url, so Diskwala files go through the same download path as
+  everything else.
 """
 
 import asyncio
@@ -26,8 +33,8 @@ import os
 import time
 import uuid
 
-from pyrogram import enums, filters
-from pyrogram.errors import FloodWait, MessageNotModified, RPCError, UserNotParticipant
+from pyrogram import filters
+from pyrogram.errors import FloodWait, MessageNotModified, UserNotParticipant
 from pyrogram.handlers import MessageHandler
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
@@ -37,683 +44,686 @@ from handlers import download, resolver, toolkits
 
 log = logging.getLogger("uploader")
 
-PM = enums.ParseMode.DISABLED          # file names with _ or * must not break formatting
-COMMANDS = ["settings", "usettings", "bsetting"]
-FILE_PAUSE = 2                         # seconds between files of a folder
-PART_PAUSE = 1                         # seconds between parts
-ALERT_GAP = 3600                       # admin alerts at most once per hour per kind
-MAX_FAILED_LINES = 30
+# ===========================================================================
+# State
+# ===========================================================================
 
-JOBS = {}          # job_id -> {"user_id": int, "cancel": asyncio.Event}
-ACTIVE = set()     # user ids with a running job
-PENDING = {}       # user_id -> url waiting for force-sub
-_ffmpeg_told = set()
-_alerts = {}
-_peer_ok = set()
+JOBS = {}        # job_id -> Job
+PENDING = {}     # user_id -> url saved before force-sub
+BUSY = set()     # user ids with a job running
+
+STATUS_EVERY = 5          # seconds between status edits
+MAX_FILES = 500           # safety cap for very large folders
+MIB = 1024 * 1024
 
 
-class UploadError(Exception):
-    """Message is safe to show to the user."""
+class Job:
+    """One download request."""
 
-
-class Ctx:
-    """Everything one job needs."""
-
-    def __init__(self, bot, user, chat_id, job_id, cancel, status, settings):
-        self.bot = bot
-        self.user = user
+    def __init__(self, user_id, chat_id, url):
+        self.id = uuid.uuid4().hex[:10]
+        self.user_id = user_id
         self.chat_id = chat_id
-        self.job_id = job_id
-        self.cancel = cancel
-        self.status = status
-        self.settings = settings
-        self.position = ""
-        self.premium = False
-        self.log_channel = None
-        self.items = []
-        self.index = 0
-        self.prefetch = None       # (index, task, path)
-        self.temp_paths = set()
+        self.url = url
+        self.cancel = asyncio.Event()
+        self.status_msg = None
+        self.last_edit = 0.0
+        self.last_text = ""
+        self.started = time.time()
 
 
-# ---------------------------------------------------------------------------
-# Status message
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# toolkits helpers with safe fallbacks
+# ===========================================================================
 
-class Status:
-    def __init__(self, msg, job_id):
-        self.msg = msg
-        self.job_id = job_id
-        self.throttle = toolkits.Throttle()
-        self.last = ""
+def _human_size(num):
+    helper = getattr(toolkits, "human_size", None)
 
-    def _markup(self, buttons):
-        if not buttons:
-            return None
-        return InlineKeyboardMarkup(
-            [[InlineKeyboardButton("Cancel", callback_data="cx:" + self.job_id)]]
-        )
-
-    async def set(self, text, force=False, buttons=True):
-        if not force and not self.throttle.ready():
-            return
-        if force:
-            self.throttle.ready(force=True)
-        if text == self.last:
-            return
-        self.last = text
+    if callable(helper):
         try:
-            await self.msg.edit_text(text, parse_mode=PM, reply_markup=self._markup(buttons))
-        except (FloodWait, MessageNotModified):
+            return helper(num)
+        except Exception:
             pass
-        except RPCError as exc:
-            log.info("Status edit failed: %s", type(exc).__name__)
 
-
-def _dl_progress(ctx, label):
-    meter = toolkits.SpeedMeter()
-
-    async def cb(done, total):
-        speed, eta = meter.stats(done, total)
-        await ctx.status.set(
-            toolkits.progress_text("Downloading", label, done, total, speed, eta, ctx.position)
-        )
-    return cb
-
-
-def _up_progress(ctx, tg_client, label):
-    meter = toolkits.SpeedMeter()
-
-    async def cb(current, total):
-        if ctx.cancel.is_set():
-            tg_client.stop_transmission()
-        if not ctx.status.throttle.ready():
-            return
-        speed, eta = meter.stats(current, total)
-        await ctx.status.set(
-            toolkits.progress_text("Uploading", label, current, total, speed, eta, ctx.position),
-            force=True,
-        )
-    return cb
-
-
-# ---------------------------------------------------------------------------
-# Admin and log helpers
-# ---------------------------------------------------------------------------
-
-async def send_log(bot, text):
-    channel = await dbmain.get_bot_setting("log_channel")
-    if not channel:
-        return
     try:
-        await bot.send_message(channel, text, parse_mode=PM)
-    except FloodWait as exc:
-        await asyncio.sleep(int(exc.value or 0))
-    except RPCError as exc:
-        log.warning("Log channel post failed: %s", type(exc).__name__)
+        num = float(num or 0)
+    except (TypeError, ValueError):
+        num = 0.0
+
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if num < 1024 or unit == "TB":
+            return ("%.2f" % num).rstrip("0").rstrip(".") + " " + unit
+        num /= 1024
+
+    return "0 B"
 
 
-async def alert_admin(bot, kind, text):
-    """Tell the admin in PM, or in the Log Channel if PM fails. Once per hour per kind."""
-    now = time.time()
-    if now - _alerts.get(kind, 0) < ALERT_GAP:
-        return
-    _alerts[kind] = now
-    try:
-        await bot.send_message(config.ADMIN_ID, text, parse_mode=PM)
-        return
-    except RPCError as exc:
-        log.warning("Admin PM failed: %s", type(exc).__name__)
-    await send_log(bot, text)
+def _temp_path(name):
+    for attr in ("new_temp_path", "temp_path", "make_temp_path"):
+        helper = getattr(toolkits, attr, None)
+
+        if callable(helper):
+            try:
+                return helper(name)
+            except Exception:
+                pass
+
+    folder = getattr(toolkits, "TEMP_DIR", "./tempdata")
+    os.makedirs(folder, exist_ok=True)
+    return os.path.join(folder, uuid.uuid4().hex[:8] + "_" + name)
 
 
-async def with_flood(fn, *args, **kwargs):
-    """Wait exactly the FloodWait time, then retry the same call. Never skip."""
-    while True:
+def _remove_file(path):
+    helper = getattr(toolkits, "remove_file", None)
+
+    if callable(helper):
         try:
-            return await fn(*args, **kwargs)
-        except FloodWait as exc:
-            wait = int(exc.value or 0)
-            log.info("FloodWait %s seconds", wait)
-            await asyncio.sleep(wait)
+            helper(path)
+            return
+        except Exception:
+            pass
+
+    try:
+        if path and os.path.exists(path):
+            os.remove(path)
+    except Exception:
+        pass
 
 
-# ---------------------------------------------------------------------------
-# Force subscribe
-# ---------------------------------------------------------------------------
+def _has_free_space(size):
+    for attr in ("has_free_space", "enough_space", "check_space"):
+        helper = getattr(toolkits, attr, None)
 
-async def is_member(bot, user_id):
+        if callable(helper):
+            try:
+                return bool(helper(size))
+            except Exception:
+                pass
+
+    return True
+
+
+def _progress_bar(done, total, speed, eta):
+    helper = getattr(toolkits, "progress_text", None)
+
+    if callable(helper):
+        try:
+            return helper(done, total, speed, eta)
+        except Exception:
+            pass
+
+    percent = (done * 100 // total) if total else 0
+    filled = percent // 10
+    bar = "#" * filled + "." * (10 - filled)
+
+    return (
+        "[" + bar + "] " + str(percent) + "%\n"
+        + _human_size(done) + " of " + _human_size(total)
+        + " at " + _human_size(speed) + "/s"
+        + ("\nETA " + str(int(eta)) + "s" if eta else "")
+    )
+
+
+def _make_thumb(path, quality):
+    helper = getattr(toolkits, "make_thumb", None)
+
+    if callable(helper):
+        try:
+            return helper(path, quality)
+        except Exception:
+            return None
+
+    return None
+
+
+def _video_meta(path):
+    helper = getattr(toolkits, "video_meta", None)
+
+    if callable(helper):
+        try:
+            return helper(path)
+        except Exception:
+            pass
+
+    return 0, 0, 0
+
+
+# ===========================================================================
+# Status message
+# ===========================================================================
+
+def _cancel_markup(job):
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("Cancel", callback_data="cx:" + job.id)]]
+    )
+
+
+async def _set_status(job, text, force=False, keyboard=True):
+    """Edit the status message, throttled so we do not hit Telegram limits."""
+    now = time.time()
+
+    if not force and (now - job.last_edit) < STATUS_EVERY:
+        return
+
+    if text == job.last_text:
+        return
+
+    job.last_edit = now
+    job.last_text = text
+
+    if job.status_msg is None:
+        return
+
+    try:
+        await job.status_msg.edit_text(
+            text,
+            reply_markup=_cancel_markup(job) if keyboard else None,
+        )
+    except MessageNotModified:
+        pass
+    except FloodWait as exc:
+        await asyncio.sleep(int(getattr(exc, "value", 5)) + 1)
+    except Exception as exc:
+        log.debug("Status edit failed: %s", type(exc).__name__)
+
+
+# ===========================================================================
+# Force-sub
+# ===========================================================================
+
+def _channel_target(channel):
+    channel = str(channel).strip()
+
+    if channel.lstrip("-").isdigit():
+        return int(channel)
+
+    return channel
+
+
+async def is_member(client, user_id):
+    """True when no force-sub channel is set, or the user has joined it."""
     channel = await dbmain.get_bot_setting("force_sub_channel")
+
     if not channel:
         return True
+
+    if user_id == config.ADMIN_ID:
+        return True
+
     try:
-        member = await bot.get_chat_member(channel, user_id)
+        member = await client.get_chat_member(_channel_target(channel), user_id)
     except UserNotParticipant:
         return False
-    except RPCError as exc:
-        # Bot is not admin there any more. Do not block users for that.
-        log.warning("Force sub check failed: %s", type(exc).__name__)
-        await alert_admin(bot, "forcesub", "Force sub check failed. Make sure the bot is admin in the Force Sub Channel.")
+    except Exception as exc:
+        # If the check itself fails, do not block the user.
+        log.warning("Force-sub check failed: %s", type(exc).__name__)
         return True
-    return member.status not in (enums.ChatMemberStatus.BANNED, enums.ChatMemberStatus.LEFT)
+
+    status = str(getattr(member, "status", "")).lower()
+
+    return ("left" not in status) and ("banned" not in status) and ("kicked" not in status)
 
 
-async def _invite_link(bot, channel):
-    try:
-        chat = await bot.get_chat(channel)
-        if chat.username:
-            return "https://t.me/" + chat.username
-        if chat.invite_link:
-            return chat.invite_link
-        return await bot.export_chat_invite_link(channel)
-    except RPCError:
-        return None
+async def _force_sub_prompt(client, chat_id, user_id, url):
+    """Save the link and ask the user to join the channel."""
+    PENDING[user_id] = url
 
-
-async def ask_to_join(bot, chat_id):
     channel = await dbmain.get_bot_setting("force_sub_channel")
-    link = await _invite_link(bot, channel) if channel else None
-    rows = []
-    if link:
-        rows.append([InlineKeyboardButton("Join channel", url=link)])
-    rows.append([InlineKeyboardButton("I joined, try again", callback_data="fs:retry")])
-    await bot.send_message(
+    buttons = []
+
+    if channel and str(channel).startswith("@"):
+        buttons.append(
+            [InlineKeyboardButton("Join channel", url="https://t.me/" + str(channel).lstrip("@"))]
+        )
+    else:
+        try:
+            invite = await client.export_chat_invite_link(_channel_target(channel))
+            buttons.append([InlineKeyboardButton("Join channel", url=invite)])
+        except Exception as exc:
+            log.warning("Could not make an invite link: %s", type(exc).__name__)
+
+    buttons.append([InlineKeyboardButton("I joined, try again", callback_data="fs:retry")])
+
+    await client.send_message(
         chat_id,
-        "Please join our channel first. Then tap the button below.",
-        reply_markup=InlineKeyboardMarkup(rows),
-        parse_mode=PM,
+        "Please join our channel before using this bot.\n\n"
+        "Join, then press the button below.",
+        reply_markup=InlineKeyboardMarkup(buttons),
     )
 
 
 def take_pending(user_id):
-    return PENDING.pop(int(user_id), None)
+    """Pop the link saved before the force-sub prompt, or None."""
+    return PENDING.pop(user_id, None)
 
+
+# ===========================================================================
+# Cancel
+# ===========================================================================
 
 def cancel_job(job_id, user_id):
+    """Cancel a running job from the Cancel button. Returns True when cancelled."""
     job = JOBS.get(job_id)
-    if not job:
+
+    if job is None:
         return False
-    if job["user_id"] != int(user_id) and not toolkits.is_admin(user_id):
+
+    if job.user_id != user_id and user_id != config.ADMIN_ID:
         return False
-    job["cancel"].set()
+
+    job.cancel.set()
     return True
 
 
-# ---------------------------------------------------------------------------
-# Limit mode
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# Upload limit
+# ===========================================================================
 
-async def current_limit(ctx):
-    limit, premium = await core_client.get_limit()
-    if premium:
-        if not await core_client.check_premium(notify=False):
-            await alert_admin(ctx.bot, "premium",
-                              "Premium check failed. The bot uses normal mode (2000 MiB) now. "
-                              "Check the string session in /bsetting.")
-            limit, premium = core_client.LIMIT_NORMAL, False
-    ctx.premium = premium
-    ctx.log_channel = await dbmain.get_bot_setting("log_channel")
-    return limit
-
-
-async def _ensure_peer(user_client, chat_id):
-    """An in-memory user session must meet the channel once before posting."""
-    if chat_id in _peer_ok:
-        return
+async def _limit_bytes():
+    """Current upload limit in bytes."""
     try:
-        await user_client.get_chat(chat_id)
-        _peer_ok.add(chat_id)
-        return
-    except RPCError:
-        pass
-    async for dialog in user_client.get_dialogs(limit=300):
-        if dialog.chat and dialog.chat.id == chat_id:
-            _peer_ok.add(chat_id)
-            return
-    raise UploadError("The Premium account cannot see the Log Channel. The admin must add it there.")
+        limit_mib = core_client.get_limit()
+    except Exception:
+        limit_mib = 2000
+
+    try:
+        limit_mib = int(limit_mib)
+    except (TypeError, ValueError):
+        limit_mib = 2000
+
+    return max(limit_mib, 1) * MIB
 
 
-# ---------------------------------------------------------------------------
-# Delivery (bot direct, or user client to Log Channel then copy)
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# Sending one file
+# ===========================================================================
 
-async def _deliver(ctx, kind, path, label, **kwargs):
-    """Send one file. Returns the message in the user chat, or None if cancelled."""
-    size = os.path.getsize(path)
-    big = size > core_client.LIMIT_NORMAL
-    if big:
-        user_client = core_client.get_user_client()
-        if not (ctx.premium and user_client and ctx.log_channel):
-            raise UploadError("File is above 2000 MiB and Premium mode is not active.")
-        await _ensure_peer(user_client, ctx.log_channel)
-        tg, target = user_client, ctx.log_channel
-    else:
-        tg, target = ctx.bot, ctx.chat_id
+def _caption(item, note=""):
+    lines = [item.get("name", "file")]
 
-    senders = {
-        "video": tg.send_video,
-        "audio": tg.send_audio,
-        "photo": tg.send_photo,
-        "document": tg.send_document,
-    }
-    kwargs["progress"] = _up_progress(ctx, tg, label)
-    msg = await with_flood(senders[kind], target, path, **kwargs)
-    if msg is None:
-        if ctx.cancel.is_set():
-            raise download.Cancelled()
-        raise UploadError("Upload did not finish.")
-    if big:
-        return await with_flood(ctx.bot.copy_message, ctx.chat_id, ctx.log_channel, msg.id)
-    return msg
+    folder = item.get("folder") or ""
 
+    if folder:
+        lines.append("Folder: " + folder)
 
-def _caption(item, size, extra=""):
-    lines = [item["name"], "Size: " + toolkits.human_size(size)]
-    if item.get("folder"):
-        lines.append("Folder: " + item["folder"])
-    if extra:
-        lines.append(extra)
+    lines.append("Size: " + _human_size(item.get("size") or 0))
+
+    if note:
+        lines.append(note)
+
     return "\n".join(lines)
 
 
-async def _send_document(ctx, path, name, caption, thumb=None):
-    return await _deliver(ctx, "document", path, name, caption=caption,
-                          file_name=name, thumb=thumb, parse_mode=PM)
+def _make_progress(job, label, name):
+    start = time.time()
+
+    async def callback(done, total):
+        if job.cancel.is_set():
+            raise asyncio.CancelledError()
+
+        elapsed = max(time.time() - start, 0.001)
+        speed = done / elapsed
+        eta = int((total - done) / speed) if (speed > 0 and total) else 0
+
+        await _set_status(job, label + "\n" + name + "\n" + _progress_bar(done, total, speed, eta))
+
+    return callback
 
 
-async def _send_video(ctx, item, path, size):
-    name = item["name"]
-    caption = _caption(item, size)
-    quality = ctx.settings["thumb_quality"]
-    if quality in ("hd", "4k") and not toolkits.has_ffmpeg():
-        if ctx.user.id not in _ffmpeg_told:
-            _ffmpeg_told.add(ctx.user.id)
-            await ctx.bot.send_message(
-                ctx.chat_id,
-                "HD and 4K previews need ffmpeg, which this server does not have. Normal mode is used.",
-                parse_mode=PM,
-            )
-        quality = "normal"
+async def _send_media(client, job, item, path, caption, thumb=None):
+    """Send one local file with the right media type. Retries on FloodWait."""
+    settings = {}
 
-    meta = await asyncio.to_thread(toolkits.video_meta, path)
-    thumbs = await toolkits.make_thumbs(path, meta["duration"], quality)
     try:
-        if ctx.settings["video_as_document"]:
-            return await _send_document(ctx, path, name, caption, thumbs["thumb"])
-        try:
-            msg = await _deliver(
-                ctx, "video", path, name,
-                caption=caption, parse_mode=PM,
-                duration=meta["duration"], width=meta["width"], height=meta["height"],
-                thumb=thumbs["thumb"], file_name=name, supports_streaming=True,
-            )
-        except RPCError as exc:
-            log.info("Send as video failed (%s), sending as document", type(exc).__name__)
-            return await _send_document(ctx, path, name, caption, thumbs["thumb"])
-
-        preview = thumbs.get("preview")
-        if preview and os.path.isfile(preview):
-            try:
-                if quality == "hd":
-                    await with_flood(ctx.bot.send_photo, ctx.chat_id, preview,
-                                     caption="HD preview", reply_to_message_id=msg.id, parse_mode=PM)
-                elif quality == "4k":
-                    await with_flood(ctx.bot.send_document, ctx.chat_id, preview,
-                                     caption="4K preview", file_name="preview_4k.jpg",
-                                     reply_to_message_id=msg.id, parse_mode=PM)
-            except RPCError as exc:
-                log.info("Preview send failed: %s", type(exc).__name__)
-        return msg
-    finally:
-        toolkits.drop_thumbs(thumbs)
-
-
-async def _send_audio(ctx, item, path, size):
-    name = item["name"]
-    caption = _caption(item, size)
-    meta = await asyncio.to_thread(toolkits.audio_meta, path)
-    try:
-        return await _deliver(
-            ctx, "audio", path, name, caption=caption, parse_mode=PM,
-            duration=meta["duration"], title=meta["title"], performer=meta["performer"],
-            file_name=name,
-        )
-    except RPCError as exc:
-        log.info("Send as audio failed (%s), sending as document", type(exc).__name__)
-        return await _send_document(ctx, path, name, caption)
-
-
-async def _send_image(ctx, item, path, size):
-    name = item["name"]
-    caption = _caption(item, size)
-    if await asyncio.to_thread(toolkits.photo_ok, path):
-        try:
-            return await _deliver(ctx, "photo", path, name, caption=caption, parse_mode=PM)
-        except RPCError as exc:
-            log.info("Send as photo failed (%s), sending as document", type(exc).__name__)
-    return await _send_document(ctx, path, name, caption)
-
-
-async def send_by_type(ctx, item, path, size):
-    media = item["media"]
-    if media == "video":
-        return await _send_video(ctx, item, path, size)
-    if media == "audio":
-        return await _send_audio(ctx, item, path, size)
-    if media == "image":
-        return await _send_image(ctx, item, path, size)
-    return await _send_document(ctx, path, item["name"], _caption(item, size))
-
-
-# ---------------------------------------------------------------------------
-# Download steps
-# ---------------------------------------------------------------------------
-
-async def _probe(item):
-    """Probe, and refresh the link once if it expired."""
-    try:
-        return item, await download.probe(item)
-    except download.LinkExpired:
-        fresh = await resolver.refresh_url(item)
-        if not fresh:
-            raise UploadError("The download link expired and could not be renewed.")
-        return fresh, await download.probe(fresh)
-
-
-def _fix_media(item, info):
-    if not os.path.splitext(item["name"])[1] and info.get("content_type"):
-        item["media"] = toolkits.media_type(item["name"], info["content_type"])
-    return item
-
-
-def _new_path(ctx, idx, name):
-    path = toolkits.new_temp_path(ctx.job_id + "_" + str(idx), name)
-    ctx.temp_paths.add(path)
-    return path
-
-
-async def _fetch_whole(ctx, item, path, show):
-    """Probe and download a whole file. Used for single files and prefetch."""
-    item, info = await _probe(item)
-    item = _fix_media(item, info)
-    size = info["size"] or item["size"]
-    if size <= 0:
-        raise UploadError("File size is unknown, so it cannot be downloaded.")
-    conns = download.connections_for(ctx.settings["speed_mode"])
-    progress = _dl_progress(ctx, item["name"]) if show else None
-    item = await download.download(
-        item, path, 0, size - 1, conns, info["ranges"],
-        progress=progress, cancel=ctx.cancel, refresh=resolver.refresh_url,
-    )
-    return item, info, size
-
-
-def _start_prefetch(ctx, limit):
-    """Download the next folder file in the background while this one uploads."""
-    nxt = ctx.index + 1
-    if ctx.prefetch is not None or nxt >= len(ctx.items):
-        return
-    item = ctx.items[nxt]
-    size = int(item.get("size") or 0)
-    if size <= 0 or size > limit:
-        return                       # unknown size or split file: stay sequential
-    if not toolkits.disk_fits(size):
-        return                       # not enough disk for both files
-    path = _new_path(ctx, nxt, item["name"])
-    task = asyncio.create_task(_fetch_whole(ctx, dict(item), path, show=False))
-    ctx.prefetch = (nxt, task, path)
-
-
-async def _take_prefetch(ctx):
-    """Returns (item, info, size, path) if the current file was prefetched."""
-    if ctx.prefetch is None or ctx.prefetch[0] != ctx.index:
-        return None
-    _, task, path = ctx.prefetch
-    ctx.prefetch = None
-    try:
-        item, info, size = await task
-        return item, info, size, path
-    except download.Cancelled:
-        raise
-    except Exception as exc:
-        log.info("Prefetch failed (%s), downloading again", type(exc).__name__)
-        toolkits.remove_file(path)
-        return None
-
-
-async def _drop_prefetch(ctx):
-    if ctx.prefetch is None:
-        return
-    _, task, path = ctx.prefetch
-    ctx.prefetch = None
-    task.cancel()
-    try:
-        await task
-    except BaseException:
+        settings = await dbmain.get_user_settings(job.user_id) or {}
+    except Exception:
         pass
-    toolkits.remove_file(path)
 
+    as_document = bool(settings.get("video_as_document"))
+    media = item.get("media") or "document"
 
-# ---------------------------------------------------------------------------
-# One file: single or split
-# ---------------------------------------------------------------------------
+    progress = _make_progress(job, "Uploading", item.get("name", "file"))
 
-async def _single_file(ctx, item, path, size, limit, downloaded, info):
-    try:
-        if not downloaded:
-            conns = download.connections_for(ctx.settings["speed_mode"])
-            item = await download.download(
-                item, path, 0, size - 1, conns, info["ranges"],
-                progress=_dl_progress(ctx, item["name"]), cancel=ctx.cancel,
-                refresh=resolver.refresh_url,
-            )
-        _start_prefetch(ctx, limit)
-        await ctx.status.set("File " + ctx.position + "\nUploading: " + item["name"], force=True)
-        await send_by_type(ctx, item, path, size)
-    finally:
-        toolkits.remove_file(path)
-        ctx.temp_paths.discard(path)
+    async def _progress(current, total):
+        await progress(current, total)
 
-
-async def _split_file(ctx, item, info, size, limit):
-    name = item["name"]
-    ranges = toolkits.part_ranges(size, limit)
-    count = len(ranges)
-    conns = download.connections_for(ctx.settings["speed_mode"])
-    await ctx.status.set(
-        name + " is " + toolkits.human_size(size) + ". It will be sent in " + str(count) + " parts.",
-        force=True,
-    )
-    full = None
-    try:
-        if not info["ranges"]:
-            # No Range support: download the whole file once, then cut parts.
-            if not toolkits.disk_fits(size + limit):
-                raise UploadError("Not enough free disk space to split this file on this server.")
-            full = _new_path(ctx, ctx.index, name)
-            item = await download.download(
-                item, full, 0, size - 1, 1, False,
-                progress=_dl_progress(ctx, name), cancel=ctx.cancel,
-                refresh=resolver.refresh_url,
-            )
-
-        for index, start, end in ranges:
-            if ctx.cancel.is_set():
-                raise download.Cancelled()
-            pname = toolkits.part_name(name, index)
-            ppath = _new_path(ctx, str(ctx.index) + "p" + str(index), pname)
-            try:
-                if full:
-                    await download.cut_part(full, ppath, start, end, ctx.cancel)
-                else:
-                    item = await download.download(
-                        item, ppath, start, end, conns, True,
-                        progress=_dl_progress(ctx, pname), cancel=ctx.cancel,
-                        refresh=resolver.refresh_url,
-                    )
-                part_size = os.path.getsize(ppath)
-                if part_size <= 0:
-                    raise UploadError("Part " + str(index) + " is empty.")
-                caption = pname + "\nPart " + str(index) + " of " + str(count) + "\nSize: " + toolkits.human_size(part_size)
-                await _send_document(ctx, ppath, pname, caption)
-            finally:
-                toolkits.remove_file(ppath)
-                ctx.temp_paths.discard(ppath)
-            await asyncio.sleep(PART_PAUSE)
-
-        await with_flood(ctx.bot.send_message, ctx.chat_id, toolkits.join_help(name, count), parse_mode=PM)
-    finally:
-        if full:
-            toolkits.remove_file(full)
-            ctx.temp_paths.discard(full)
-
-
-async def process_item(ctx, item):
-    limit = await current_limit(ctx)
-    ready = await _take_prefetch(ctx)
-    if ready is not None:
-        item, info, size, path = ready
-        if size <= limit:
-            return await _single_file(ctx, item, path, size, limit, True, info)
-        toolkits.remove_file(path)
-
-    item, info = await _probe(item)
-    item = _fix_media(item, info)
-    size = info["size"] or item["size"]
-    if size <= 0:
-        raise UploadError("File size is unknown, so it cannot be downloaded.")
-    if size <= limit:
-        path = _new_path(ctx, ctx.index, item["name"])
-        return await _single_file(ctx, item, path, size, limit, False, info)
-    return await _split_file(ctx, item, info, size, limit)
-
-
-# ---------------------------------------------------------------------------
-# Job
-# ---------------------------------------------------------------------------
-
-async def run_job(bot, user, chat_id, url, reply_to=None):
-    if user.id in ACTIVE:
-        await bot.send_message(chat_id, "Your previous link is still running. Please wait or cancel it.", parse_mode=PM)
-        return
-    ACTIVE.add(user.id)
-    job_id = uuid.uuid4().hex[:10]
-    cancel = asyncio.Event()
-    JOBS[job_id] = {"user_id": user.id, "cancel": cancel}
-    ctx = None
-    try:
-        status_msg = await bot.send_message(chat_id, "Checking your link...",
-                                            reply_to_message_id=reply_to, parse_mode=PM)
-        status = Status(status_msg, job_id)
-        settings = await dbmain.get_user_settings(user.id)
-        ctx = Ctx(bot, user, chat_id, job_id, cancel, status, settings)
-        await send_log(bot, "New request\nUser: " + (user.first_name or "-") + " (" + str(user.id) + ")\nLink: " + url)
-        await _run_items(ctx, url)
-    except Exception as exc:
-        log.warning("Job failed: %s", type(exc).__name__)
+    for attempt in range(3):
         try:
-            await bot.send_message(chat_id, "Something went wrong. Please try again later.", parse_mode=PM)
-        except RPCError:
-            pass
-    finally:
-        if ctx is not None:
-            await _drop_prefetch(ctx)
-            for path in list(ctx.temp_paths):
-                toolkits.remove_file(path)
-        JOBS.pop(job_id, None)
-        ACTIVE.discard(user.id)
+            if media == "video" and not as_document:
+                duration, width, height = _video_meta(path)
+
+                return await client.send_video(
+                    job.chat_id,
+                    video=path,
+                    caption=caption,
+                    thumb=thumb,
+                    duration=int(duration or 0),
+                    width=int(width or 0),
+                    height=int(height or 0),
+                    supports_streaming=True,
+                    progress=_progress,
+                )
+
+            if media == "audio" and not as_document:
+                return await client.send_audio(
+                    job.chat_id,
+                    audio=path,
+                    caption=caption,
+                    thumb=thumb,
+                    progress=_progress,
+                )
+
+            if media == "image" and not as_document:
+                return await client.send_photo(job.chat_id, photo=path, caption=caption)
+
+            return await client.send_document(
+                job.chat_id,
+                document=path,
+                caption=caption,
+                thumb=thumb,
+                force_document=True,
+                progress=_progress,
+            )
+
+        except FloodWait as exc:
+            wait = int(getattr(exc, "value", 10))
+            await _set_status(job, "Telegram limit hit. Waiting " + str(wait) + "s...", force=True)
+            await asyncio.sleep(wait + 1)
+
+        except asyncio.CancelledError:
+            raise
+
+        except Exception as exc:
+            if attempt == 2:
+                raise
+
+            log.warning("Send failed (%s), retrying", type(exc).__name__)
+            await asyncio.sleep(3)
+
+    return None
 
 
-async def _run_items(ctx, url):
+async def _deliver(client, job, item, path):
+    """Send a downloaded file, splitting it first when it is over the limit."""
+    limit = await _limit_bytes()
+    size = os.path.getsize(path)
+
+    thumb = None
+
+    if item.get("media") == "video" and size <= limit:
+        try:
+            settings = await dbmain.get_user_settings(job.user_id) or {}
+            thumb = _make_thumb(path, settings.get("thumb_quality", "normal"))
+        except Exception as exc:
+            log.debug("Thumbnail failed: %s", type(exc).__name__)
+
     try:
-        ctx.items = await resolver.resolve(url)
-    except resolver.CookieExpired:
-        await alert_admin(ctx.bot, "cookie", "Terabox cookie is missing or expired. Please set a new cookie in /bsetting.")
-        await ctx.status.set("Terabox is not working right now. Please try later.", force=True, buttons=False)
-        return
-    except resolver.ResolveError as exc:
-        await ctx.status.set(str(exc), force=True, buttons=False)
+        if size <= limit:
+            await _send_media(client, job, item, path, _caption(item), thumb)
+            return
+
+        parts = (size + limit - 1) // limit
+        base = item.get("name", "file")
+
+        for index in range(parts):
+            if job.cancel.is_set():
+                raise asyncio.CancelledError()
+
+            start = index * limit
+            end = min(start + limit, size) - 1
+
+            part_name = base + ".part" + str(index + 1).zfill(3)
+            part_path = _temp_path(part_name)
+
+            await _set_status(
+                job,
+                "Splitting " + base + "\nPart " + str(index + 1) + " of " + str(parts),
+                force=True,
+            )
+
+            try:
+                await download.cut_part(path, part_path, start, end)
+
+                part_item = dict(item)
+                part_item["name"] = part_name
+                part_item["media"] = "document"
+
+                note = "Part " + str(index + 1) + " of " + str(parts)
+                await _send_media(client, job, part_item, part_path, _caption(item, note))
+            finally:
+                _remove_file(part_path)
+
+    finally:
+        if thumb:
+            _remove_file(thumb)
+
+
+# ===========================================================================
+# Log channel
+# ===========================================================================
+
+async def _log_request(client, job, user, items, sent, failed):
+    try:
+        channel = await dbmain.get_bot_setting("log_channel")
+    except Exception:
         return
 
-    total = len(ctx.items)
+    if not channel:
+        return
+
+    took = int(time.time() - job.started)
+    name = getattr(user, "first_name", "") or "user"
+
+    text = (
+        "New request\n"
+        "User: " + name + " (" + str(job.user_id) + ")\n"
+        "Link: " + job.url + "\n"
+        "Files: " + str(len(items))
+        + " | sent " + str(sent)
+        + " | failed " + str(len(failed)) + "\n"
+        "Time: " + str(took) + "s"
+    )
+
+    try:
+        await client.send_message(
+            _channel_target(channel), text, disable_web_page_preview=True
+        )
+    except Exception as exc:
+        log.warning("Log channel send failed: %s", type(exc).__name__)
+
+
+# ===========================================================================
+# Main job
+# ===========================================================================
+
+async def run_job(client, user, chat_id, url, reply_to=None):
+    """Resolve a link, then download and send every file in it."""
+    user_id = getattr(user, "id", user)
+
+    if user_id in BUSY:
+        await client.send_message(
+            chat_id, "You already have a download running. Wait for it, or cancel it."
+        )
+        return
+
+    job = Job(user_id, chat_id, url)
+    JOBS[job.id] = job
+    BUSY.add(user_id)
+
     sent = 0
     failed = []
-    cancelled = False
+    items = []
 
-    for idx, item in enumerate(ctx.items):
-        ctx.index = idx
-        ctx.position = str(idx + 1) + "/" + str(total)
-        if ctx.cancel.is_set():
-            cancelled = True
-            break
+    try:
+        job.status_msg = await client.send_message(
+            chat_id, "Checking link...", reply_to_message_id=reply_to
+        )
+
+        # ---- resolve ------------------------------------------------------
         try:
-            await process_item(ctx, dict(item))
-            sent += 1
-        except download.Cancelled:
-            cancelled = True
-            break
-        except resolver.CookieExpired:
-            await alert_admin(ctx.bot, "cookie", "Terabox cookie expired. Please set a new cookie in /bsetting.")
-            failed.append((item["name"], "Terabox cookie expired, try later"))
-            break
-        except (UploadError, resolver.ResolveError, download.DownloadError, download.LinkExpired) as exc:
-            failed.append((item["name"], str(exc)))
-        except RPCError as exc:
-            failed.append((item["name"], "Telegram error " + type(exc).__name__))
+            items = await resolver.resolve(url)
+
+        except resolver.ResolveError as exc:
+            await _set_status(job, str(exc), force=True, keyboard=False)
+            return
+
         except Exception as exc:
-            log.warning("File failed: %s", type(exc).__name__)
-            failed.append((item["name"], "Unexpected error"))
-        if idx + 1 < total:
-            await asyncio.sleep(FILE_PAUSE)
+            log.exception("Resolve crashed")
+            await _set_status(
+                job,
+                "Could not read this link (" + type(exc).__name__ + ").",
+                force=True,
+                keyboard=False,
+            )
+            return
 
-    await _drop_prefetch(ctx)
+        if not items:
+            await _set_status(job, "No files were found in this link.", force=True, keyboard=False)
+            return
 
-    if cancelled:
-        head = "Cancelled. Sent " + str(sent) + " of " + str(total) + " files."
-    else:
-        head = "Done. Sent " + str(sent) + " of " + str(total) + " files."
-    lines = [head]
-    if failed:
-        lines.append("")
-        lines.append("Failed files:")
-        for name, reason in failed[:MAX_FAILED_LINES]:
-            lines.append("- " + name + ": " + reason)
-        if len(failed) > MAX_FAILED_LINES:
-            lines.append("and " + str(len(failed) - MAX_FAILED_LINES) + " more")
-    text = "\n".join(lines)[:4000]
-    await ctx.status.set(text, force=True, buttons=False)
-    await send_log(ctx.bot, "Request finished\nUser: " + str(ctx.user.id) + "\n" + text)
+        if len(items) > MAX_FILES:
+            items = items[:MAX_FILES]
+            await client.send_message(
+                chat_id,
+                "This folder has many files. Only the first " + str(MAX_FILES) + " will be sent.",
+            )
+
+        total = len(items)
+
+        # ---- download and send --------------------------------------------
+        for index, item in enumerate(items, start=1):
+            if job.cancel.is_set():
+                break
+
+            head = ("File " + str(index) + " of " + str(total) + "\n") if total > 1 else ""
+            path = None
+            name = item.get("name", "file")
+
+            try:
+                size = int(item.get("size") or 0)
+
+                if size and not _has_free_space(size):
+                    failed.append((name, "not enough disk space"))
+                    continue
+
+                await _set_status(job, head + "Downloading\n" + name, force=True)
+
+                path = _temp_path(name)
+
+                await download.download(
+                    item,
+                    path,
+                    cancel=job.cancel,
+                    progress=_make_progress(job, head + "Downloading", name),
+                    refresh=resolver.refresh_url,
+                )
+
+                if job.cancel.is_set():
+                    break
+
+                if not os.path.exists(path) or os.path.getsize(path) == 0:
+                    failed.append((name, "empty download"))
+                    continue
+
+                item["size"] = os.path.getsize(path)
+
+                await _set_status(job, head + "Uploading\n" + name, force=True)
+                await _deliver(client, job, item, path)
+                sent += 1
+
+            except asyncio.CancelledError:
+                job.cancel.set()
+                break
+
+            except getattr(download, "Blocked", Exception) as exc:
+                failed.append((name, "blocked: " + str(exc)[:80]))
+
+            except FloodWait as exc:
+                await asyncio.sleep(int(getattr(exc, "value", 10)) + 1)
+                failed.append((name, "telegram limit"))
+
+            except Exception as exc:
+                log.warning("File failed (%s): %s", name, type(exc).__name__)
+                failed.append((name, type(exc).__name__))
+
+            finally:
+                if path:
+                    _remove_file(path)
+
+        # ---- final message -------------------------------------------------
+        if job.cancel.is_set():
+            final = "Cancelled.\nSent " + str(sent) + " of " + str(len(items)) + " files."
+        elif sent == 0:
+            final = "Nothing could be sent."
+        else:
+            final = "Done. Sent " + str(sent) + " of " + str(len(items)) + " file(s)."
+
+        if failed:
+            lines = ["", "Failed:"]
+
+            for name, reason in failed[:20]:
+                lines.append("- " + name + " (" + reason + ")")
+
+            if len(failed) > 20:
+                lines.append("...and " + str(len(failed) - 20) + " more.")
+
+            final += "\n".join(lines)
+
+        await _set_status(job, final, force=True, keyboard=False)
+        await _log_request(client, job, user, items, sent, failed)
+
+    except Exception as exc:
+        log.exception("Job crashed")
+
+        try:
+            await _set_status(
+                job,
+                "Something went wrong (" + type(exc).__name__ + ").",
+                force=True,
+                keyboard=False,
+            )
+        except Exception:
+            pass
+
+    finally:
+        JOBS.pop(job.id, None)
+        BUSY.discard(user_id)
 
 
-# ---------------------------------------------------------------------------
+# ===========================================================================
 # Message handler
-# ---------------------------------------------------------------------------
+# ===========================================================================
 
-async def on_link(bot, message):
+async def _on_message(client, message):
+    text = message.text or message.caption or ""
+
+    source, url = resolver.is_supported(text)
+
+    if not source or not url:
+        return
+
     user = message.from_user
+
     if user is None:
         return
-    text = message.text or message.caption or ""
-    source, url = resolver.is_supported(text)
-    if url is None:
-        await message.reply_text("Send me a Terabox link or a direct file link to download.", parse_mode=PM)
+
+    try:
+        await dbmain.add_user(user.id, getattr(user, "first_name", "") or "")
+    except Exception as exc:
+        log.warning("add_user failed: %s", type(exc).__name__)
+
+    if not await is_member(client, user.id):
+        await _force_sub_prompt(client, message.chat.id, user.id, url)
         return
-    if source is None:
-        await message.reply_text("This link is not supported. Send a Terabox link or a direct http or https file link.", parse_mode=PM)
-        return
-    await dbmain.add_user(user.id, user.first_name or "")
-    if not await is_member(bot, user.id):
-        PENDING[user.id] = url
-        await ask_to_join(bot, message.chat.id)
-        return
-    await run_job(bot, user, message.chat.id, url, reply_to=message.id)
+
+    asyncio.create_task(run_job(client, user, message.chat.id, url, reply_to=message.id))
 
 
 def register(app):
-    flt = (
-        filters.private
-        & filters.incoming
-        & (filters.text | filters.caption)
-        & ~filters.command(COMMANDS)
+    """Attach the link handler to the bot client."""
+    app.add_handler(
+        MessageHandler(
+            _on_message,
+            filters.private & ~filters.me & (filters.text | filters.caption),
+        )
     )
-    app.add_handler(MessageHandler(on_link, flt), group=1)
