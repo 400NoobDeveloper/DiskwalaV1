@@ -4,14 +4,14 @@ handlers/download.py
 FAST DOWNLOAD engine (pure Python, aiohttp). No system packages needed.
 
 Main functions:
-  probe(item)
-      -> {"size": int, "ranges": bool, "content_type": str}
-  download(item, path, start, end, connections, ranges, progress, cancel, refresh)
-      Downloads bytes start..end (inclusive) of the remote file into path.
-      Returns the item (its url may have been refreshed).
-  cut_part(src, dst, start, end)
-      Copies a byte range of a local file into a new file. Used when the
-      server has no Range support and the whole file was downloaded first.
+ probe(item)
+    -> {"size": int, "ranges": bool, "content_type": str}
+ download(item, path, start, end, connections, ranges, progress, cancel, refresh)
+    Downloads bytes start..end (inclusive) of the remote file into path.
+    Returns the item (its url may have been refreshed).
+ cut_part(src, dst, start, end)
+    Copies a byte range of a local file into a new file. Used when the
+    server has no Range support and the whole file was downloaded first.
 
 "item" is a dict from handlers/resolver.py with at least: url, headers, name, size.
 "progress" is an async function progress(done, total), called at most every
@@ -20,10 +20,10 @@ Main functions:
 "refresh" is an async function refresh(item) -> item with a fresh url, or None.
 
 Network safety:
-  Every request goes through _open(). Redirects are followed by hand and every
-  hop is checked. Host names are resolved by _PublicResolver, which refuses
-  private, loopback, link-local and other non-public addresses at connect time.
-  A blocked link raises Blocked and is never retried.
+ Every request goes through _open(). Redirects are followed by hand and every
+ hop is checked. Host names are resolved by _PublicResolver, which refuses
+ private, loopback, link-local and other non-public addresses at connect time.
+ A blocked link raises Blocked and is never retried.
 """
 
 import asyncio
@@ -43,12 +43,12 @@ from handlers import toolkits
 
 log = logging.getLogger("download")
 
-CHUNK_SIZE = 8 * 1024 * 1024        # 8 MiB per queued chunk
-READ_SIZE = 1024 * 1024             # read the network in 1 MiB pieces
-SEGMENT_MIN = 5 * 1024 * 1024       # segmented download only above about 5 MiB
+CHUNK_SIZE = 8 * 1024 * 1024  # 8 MiB per queued chunk
+READ_SIZE = 1024 * 1024  # read the network in 1 MiB pieces
+SEGMENT_MIN = 5 * 1024 * 1024  # segmented download only above about 5 MiB
 MAX_RETRY = 5
-RETRY_BASE_DELAY = 2                # seconds, grows with each attempt
-COPY_SIZE = 4 * 1024 * 1024         # local copy buffer for cut_part
+RETRY_BASE_DELAY = 2  # seconds, grows with each attempt
+COPY_SIZE = 4 * 1024 * 1024  # local copy buffer for cut_part
 MAX_REDIRECTS = 5
 SPEED_CONNECTIONS = {"normal": 1, "fast": 8, "max": 16}
 REDIRECT_CODES = (301, 302, 303, 307, 308)
@@ -134,7 +134,7 @@ def _check_url(url):
     try:
         ipaddress.ip_address(host.split("%")[0])
     except ValueError:
-        return                       # a name: checked by _PublicResolver
+        return  # a name: checked by _PublicResolver
     if not _ip_is_public(host):
         raise Blocked(BLOCKED_TEXT)
 
@@ -253,19 +253,19 @@ async def probe(item):
         # Range support is only trusted after a real 206 answer.
         try:
             async with _open(session, "GET", item["url"],
-                             _headers(item, {"Range": "bytes=0-0"})) as resp:
+                            _headers(item, {"Range": "bytes=0-0"})) as resp:
                 _check_status(resp.status)
                 if resp.status == 206:
                     match = _CONTENT_RANGE.search(resp.headers.get("Content-Range", ""))
                     if match and match.group(3) != "*":
                         result["size"] = int(match.group(3))
-                    result["ranges"] = True
+                        result["ranges"] = True
                 else:
                     length = resp.headers.get("Content-Length", "")
                     if length.isdigit() and int(length) > 0:
                         result["size"] = int(length)
-                if not result["content_type"]:
-                    result["content_type"] = resp.headers.get("Content-Type", "")
+                    if not result["content_type"]:
+                        result["content_type"] = resp.headers.get("Content-Type", "")
         except (Blocked, LinkExpired, Throttled):
             raise
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
@@ -388,9 +388,9 @@ async def _chunk_with_retry(session, state, fh, chunk):
         except (DownloadError, aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
             log.info("Chunk %s retry %s: %s", c_start, attempt + 1, type(exc).__name__)
             attempt += 1
-        if attempt >= MAX_RETRY:
-            return False
-        await asyncio.sleep(RETRY_BASE_DELAY * attempt)
+            if attempt >= MAX_RETRY:
+                return False
+            await asyncio.sleep(RETRY_BASE_DELAY * attempt)
 
 
 # ---------------------------------------------------------------------------
@@ -470,7 +470,7 @@ async def _single(state, path, start, end, ranges):
         try:
             async with _session(1) as session:
                 async with _open(session, "GET", state.item["url"],
-                                 _headers(state.item, extra)) as resp:
+                                _headers(state.item, extra)) as resp:
                     _check_status(resp.status)
                     if ranges and resp.status != 206:
                         raise DownloadError("Server ignored the byte range.")
