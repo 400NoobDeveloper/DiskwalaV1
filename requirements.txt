@@ -1,16 +1,18 @@
-# Telegram bot
-pyrogram==2.0.106
+# Telegram library used by your existing bot
+pyrofork==2.3.41
 TgCrypto==1.2.5
 
-# Configuration
+# MongoDB
+motor==3.6.0
+pymongo==4.9.2
+dnspython==2.7.0
+
+# Existing bot utilities
+aiohttp==3.10.10
+aiofiles==24.1.0
+hachoir==3.3.0
+Pillow==10.4.0
 python-dotenv>=1.0,<2
 
-# MongoDB database
-motor>=3.3,<4
-dnspython>=2.6,<3
-
-# Downloading resolved media
-aiohttp>=3.10,<4
-
-# DiskWala browser resolver
+# Added only for the DiskWala browser resolver
 playwright>=1.48,<2
