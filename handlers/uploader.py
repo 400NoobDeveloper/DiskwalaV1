@@ -1,30 +1,31 @@
 """
 handlers/uploader.py
 
-Main link handler: resolve -> download -> send to Telegram.
+Main link handler: resolve -> probe -> download -> send to Telegram.
 
 Flow:
-  1. user sends a link in a private chat
-  2. force-sub check, if a force-sub channel is set
-  3. resolver.resolve(url) -> list of items (Terabox, Diskwala or direct)
-  4. for each item: download to a temp file, send it, delete the temp file
-  5. folders show a "3 of 25" count
-  6. files over the upload limit are split into parts
-  7. a short request log is sent to the Log Channel
-  8. failed files are listed at the end
+ 1. user sends a link in a private chat
+ 2. force-sub check, if a force-sub channel is set
+ 3. resolver.resolve(url) -> list of items (Terabox, Diskwala or direct)
+ 4. for each item: probe the file server for the real size and Range
+    support, download to a temp file, send it, delete the temp file
+ 5. folders show a "3 of 25" count
+ 6. files over the upload limit are split into parts
+ 7. a short request log is sent to the Log Channel
+ 8. failed files are listed at the end
 
 Used by handlers/callback.py:
-  JOBS                        - dict of running jobs (bot.py cancels these on shutdown)
-  cancel_job(job_id, user_id) - plain function, returns True or False
-  is_member(client, user_id)  - force-sub check
-  take_pending(user_id)       - the link saved before the force-sub prompt
-  run_job(client, user, chat_id, url, reply_to=None)
-  register(app)               - attaches the message handler
+ JOBS - dict of running jobs (bot.py cancels these on shutdown)
+ cancel_job(job_id, user_id) - plain function, returns True or False
+ is_member(client, user_id) - force-sub check
+ take_pending(user_id) - the link saved before the force-sub prompt
+ run_job(client, user, chat_id, url, reply_to=None)
+ register(app) - attaches the message handler
 
 Diskwala note:
-  There is no special Diskwala branch here. The resolver returns a normal item
-  with a real url, so Diskwala files go through the same download path as
-  everything else.
+ There is no special Diskwala branch here. The resolver returns a normal item
+ with a real url, so Diskwala files go through the same download path as
+ everything else.
 """
 
 import asyncio
@@ -48,13 +49,12 @@ log = logging.getLogger("uploader")
 # State
 # ===========================================================================
 
-JOBS = {}        # job_id -> Job
-PENDING = {}     # user_id -> url saved before force-sub
-BUSY = set()     # user ids with a job running
+JOBS = {}          # job_id -> Job
+PENDING = {}       # user_id -> url saved before force-sub
+BUSY = set()       # user ids with a job running
 
-STATUS_EVERY = 5          # seconds between status edits
-MAX_FILES = 500           # safety cap for very large folders
-MIB = 1024 * 1024
+STATUS_EVERY = 5   # seconds between status edits
+MAX_FILES = 500   # safety cap for very large folders
 
 
 class Job:
@@ -98,19 +98,26 @@ def _human_size(num):
     return "0 B"
 
 
-def _temp_path(name):
-    for attr in ("new_temp_path", "temp_path", "make_temp_path"):
-        helper = getattr(toolkits, attr, None)
+def _temp_path(job_id, name):
+    helper = getattr(toolkits, "new_temp_path", None)
 
-        if callable(helper):
-            try:
-                return helper(name)
-            except Exception:
-                pass
+    if callable(helper):
+        try:
+            return helper(job_id, name)
+        except Exception:
+            pass
 
     folder = getattr(toolkits, "TEMP_DIR", "./tempdata")
     os.makedirs(folder, exist_ok=True)
-    return os.path.join(folder, uuid.uuid4().hex[:8] + "_" + name)
+
+    clean = getattr(toolkits, "clean_filename", None)
+    if callable(clean):
+        try:
+            name = clean(name)
+        except Exception:
+            pass
+
+    return os.path.join(folder, str(job_id) + "_" + name)
 
 
 def _remove_file(path):
@@ -131,7 +138,7 @@ def _remove_file(path):
 
 
 def _has_free_space(size):
-    for attr in ("has_free_space", "enough_space", "check_space"):
+    for attr in ("disk_fits", "has_free_space", "enough_space", "check_space"):
         helper = getattr(toolkits, attr, None)
 
         if callable(helper):
@@ -143,49 +150,139 @@ def _has_free_space(size):
     return True
 
 
-def _progress_bar(done, total, speed, eta):
+def _progress_text(action, name, done, total, speed, eta):
     helper = getattr(toolkits, "progress_text", None)
 
     if callable(helper):
         try:
-            return helper(done, total, speed, eta)
+            return helper(action, name, done, total, speed, eta)
         except Exception:
             pass
 
-    percent = (done * 100 // total) if total else 0
-    filled = percent // 10
+    percent = (done * 100.0 / total) if total else 0.0
+    filled = int(percent // 10)
     bar = "#" * filled + "." * (10 - filled)
 
-    return (
-        "[" + bar + "] " + str(percent) + "%\n"
-        + _human_size(done) + " of " + _human_size(total)
-        + " at " + _human_size(speed) + "/s"
-        + ("\nETA " + str(int(eta)) + "s" if eta else "")
-    )
+    lines = [
+        action + ": " + name,
+        "[" + bar + "] " + ("%.1f" % percent) + "%",
+        _human_size(done) + " of " + _human_size(total),
+        "Speed: " + _human_size(speed) + "/s",
+    ]
+
+    if eta and eta > 0:
+        lines.append("ETA " + str(int(eta)) + "s")
+
+    return "\n".join(lines)
 
 
-def _make_thumb(path, quality):
-    helper = getattr(toolkits, "make_thumb", None)
+async def _make_thumbs(path, duration, quality):
+    """Return the thumbs dict from toolkits, or {} when unavailable."""
+    helper = getattr(toolkits, "make_thumbs", None)
 
     if callable(helper):
         try:
-            return helper(path, quality)
+            return await helper(path, duration, quality) or {}
         except Exception:
-            return None
+            return {}
 
-    return None
+    return {}
+
+
+def _drop_thumbs(thumbs):
+    if not thumbs:
+        return
+
+    helper = getattr(toolkits, "drop_thumbs", None)
+
+    if callable(helper):
+        try:
+            helper(thumbs)
+            return
+        except Exception:
+            pass
+
+    for key in ("thumb", "preview"):
+        _remove_file(thumbs.get(key))
 
 
 def _video_meta(path):
+    """Return (duration, width, height) as ints. Never raises."""
     helper = getattr(toolkits, "video_meta", None)
 
     if callable(helper):
         try:
-            return helper(path)
+            meta = helper(path)
+
+            if isinstance(meta, dict):
+                return (
+                    int(meta.get("duration") or 0),
+                    int(meta.get("width") or 0),
+                    int(meta.get("height") or 0),
+                )
+
+            if isinstance(meta, (tuple, list)) and len(meta) == 3:
+                return int(meta[0] or 0), int(meta[1] or 0), int(meta[2] or 0)
         except Exception:
             pass
 
     return 0, 0, 0
+
+
+def _audio_meta(path):
+    """Return (duration, title, performer). Never raises."""
+    helper = getattr(toolkits, "audio_meta", None)
+
+    if callable(helper):
+        try:
+            meta = helper(path)
+
+            if isinstance(meta, dict):
+                return (
+                    int(meta.get("duration") or 0),
+                    meta.get("title"),
+                    meta.get("performer"),
+                )
+        except Exception:
+            pass
+
+    return 0, None, None
+
+
+def _photo_ok(path):
+    helper = getattr(toolkits, "photo_ok", None)
+
+    if callable(helper):
+        try:
+            return bool(helper(path))
+        except Exception:
+            return False
+
+    return True
+
+
+def _part_name(name, index):
+    helper = getattr(toolkits, "part_name", None)
+
+    if callable(helper):
+        try:
+            return helper(name, index)
+        except Exception:
+            pass
+
+    return "{}.{:03d}".format(name, index)
+
+
+def _join_help(name, count):
+    helper = getattr(toolkits, "join_help", None)
+
+    if callable(helper):
+        try:
+            return helper(name, count)
+        except Exception:
+            pass
+
+    return "All " + str(count) + " parts of " + name + " were sent."
 
 
 # ===========================================================================
@@ -320,18 +417,14 @@ def cancel_job(job_id, user_id):
 # ===========================================================================
 
 async def _limit_bytes():
-    """Current upload limit in bytes."""
+    """Current upload limit in bytes (2000 MiB normal, 4000 MiB Premium)."""
     try:
-        limit_mib = core_client.get_limit()
+        limit, _premium = await core_client.get_limit()
+        limit = int(limit)
     except Exception:
-        limit_mib = 2000
+        limit = 2097152000
 
-    try:
-        limit_mib = int(limit_mib)
-    except (TypeError, ValueError):
-        limit_mib = 2000
-
-    return max(limit_mib, 1) * MIB
+    return max(limit, 1)
 
 
 # ===========================================================================
@@ -354,18 +447,18 @@ def _caption(item, note=""):
     return "\n".join(lines)
 
 
-def _make_progress(job, label, name):
-    start = time.time()
+def _make_progress(job, action, name):
+    start = time.monotonic()
 
     async def callback(done, total):
         if job.cancel.is_set():
             raise asyncio.CancelledError()
 
-        elapsed = max(time.time() - start, 0.001)
+        elapsed = max(time.monotonic() - start, 0.001)
         speed = done / elapsed
         eta = int((total - done) / speed) if (speed > 0 and total) else 0
 
-        await _set_status(job, label + "\n" + name + "\n" + _progress_bar(done, total, speed, eta))
+        await _set_status(job, _progress_text(action, name, done, total, speed, eta))
 
     return callback
 
@@ -384,9 +477,6 @@ async def _send_media(client, job, item, path, caption, thumb=None):
 
     progress = _make_progress(job, "Uploading", item.get("name", "file"))
 
-    async def _progress(current, total):
-        await progress(current, total)
-
     for attempt in range(3):
         try:
             if media == "video" and not as_document:
@@ -401,19 +491,24 @@ async def _send_media(client, job, item, path, caption, thumb=None):
                     width=int(width or 0),
                     height=int(height or 0),
                     supports_streaming=True,
-                    progress=_progress,
+                    progress=progress,
                 )
 
             if media == "audio" and not as_document:
+                duration, title, performer = _audio_meta(path)
+
                 return await client.send_audio(
                     job.chat_id,
                     audio=path,
                     caption=caption,
                     thumb=thumb,
-                    progress=_progress,
+                    duration=int(duration or 0),
+                    title=title,
+                    performer=performer,
+                    progress=progress,
                 )
 
-            if media == "image" and not as_document:
+            if media == "image" and not as_document and _photo_ok(path):
                 return await client.send_photo(job.chat_id, photo=path, caption=caption)
 
             return await client.send_document(
@@ -422,7 +517,7 @@ async def _send_media(client, job, item, path, caption, thumb=None):
                 caption=caption,
                 thumb=thumb,
                 force_document=True,
-                progress=_progress,
+                progress=progress,
             )
 
         except FloodWait as exc:
@@ -448,14 +543,17 @@ async def _deliver(client, job, item, path):
     limit = await _limit_bytes()
     size = os.path.getsize(path)
 
-    thumb = None
+    thumbs = {}
 
     if item.get("media") == "video" and size <= limit:
         try:
             settings = await dbmain.get_user_settings(job.user_id) or {}
-            thumb = _make_thumb(path, settings.get("thumb_quality", "normal"))
+            duration, _w, _h = _video_meta(path)
+            thumbs = await _make_thumbs(path, duration, settings.get("thumb_quality", "normal"))
         except Exception as exc:
             log.debug("Thumbnail failed: %s", type(exc).__name__)
+
+    thumb = thumbs.get("thumb")
 
     try:
         if size <= limit:
@@ -465,37 +563,42 @@ async def _deliver(client, job, item, path):
         parts = (size + limit - 1) // limit
         base = item.get("name", "file")
 
-        for index in range(parts):
+        for index in range(1, parts + 1):
             if job.cancel.is_set():
                 raise asyncio.CancelledError()
 
-            start = index * limit
+            start = (index - 1) * limit
             end = min(start + limit, size) - 1
 
-            part_name = base + ".part" + str(index + 1).zfill(3)
-            part_path = _temp_path(part_name)
+            part_name = _part_name(base, index)
+            part_path = _temp_path(job.id, part_name)
 
             await _set_status(
                 job,
-                "Splitting " + base + "\nPart " + str(index + 1) + " of " + str(parts),
+                "Splitting " + base + "\nPart " + str(index) + " of " + str(parts),
                 force=True,
             )
 
             try:
-                await download.cut_part(path, part_path, start, end)
+                await download.cut_part(path, part_path, start, end, cancel=job.cancel)
 
                 part_item = dict(item)
                 part_item["name"] = part_name
+                part_item["size"] = end - start + 1
                 part_item["media"] = "document"
 
-                note = "Part " + str(index + 1) + " of " + str(parts)
-                await _send_media(client, job, part_item, part_path, _caption(item, note))
+                note = "Part " + str(index) + " of " + str(parts)
+                await _send_media(client, job, part_item, part_path, _caption(part_item, note))
             finally:
                 _remove_file(part_path)
 
+        try:
+            await client.send_message(job.chat_id, _join_help(base, parts))
+        except Exception:
+            pass
+
     finally:
-        if thumb:
-            _remove_file(thumb)
+        _drop_thumbs(thumbs)
 
 
 # ===========================================================================
@@ -590,6 +693,13 @@ async def run_job(client, user, chat_id, url, reply_to=None):
 
         total = len(items)
 
+        try:
+            settings = await dbmain.get_user_settings(job.user_id)
+        except Exception:
+            settings = {}
+
+        connections = download.connections_for(settings.get("speed_mode", "fast"))
+
         # ---- download and send --------------------------------------------
         for index, item in enumerate(items, start=1):
             if job.cancel.is_set():
@@ -600,19 +710,34 @@ async def run_job(client, user, chat_id, url, reply_to=None):
             name = item.get("name", "file")
 
             try:
-                size = int(item.get("size") or 0)
+                # Read the real size and Range support from the file server.
+                await _set_status(job, head + "Checking file...\n" + name, force=True)
 
-                if size and not _has_free_space(size):
+                info = await download.probe(item)
+
+                size = int(info.get("size") or item.get("size") or 0)
+
+                if size <= 0:
+                    failed.append((name, "could not read the file size"))
+                    continue
+
+                item["size"] = size
+
+                if not _has_free_space(size):
                     failed.append((name, "not enough disk space"))
                     continue
 
                 await _set_status(job, head + "Downloading\n" + name, force=True)
 
-                path = _temp_path(name)
+                path = _temp_path(job.id, name)
 
                 await download.download(
                     item,
                     path,
+                    start=0,
+                    end=size - 1,
+                    connections=connections,
+                    ranges=bool(info.get("ranges")),
                     cancel=job.cancel,
                     progress=_make_progress(job, head + "Downloading", name),
                     refresh=resolver.refresh_url,
@@ -635,8 +760,15 @@ async def run_job(client, user, chat_id, url, reply_to=None):
                 job.cancel.set()
                 break
 
-            except getattr(download, "Blocked", Exception) as exc:
+            except download.Blocked as exc:
                 failed.append((name, "blocked: " + str(exc)[:80]))
+
+            except download.Cancelled:
+                job.cancel.set()
+                break
+
+            except download.DownloadError as exc:
+                failed.append((name, str(exc)[:120]))
 
             except FloodWait as exc:
                 await asyncio.sleep(int(getattr(exc, "value", 10)) + 1)
