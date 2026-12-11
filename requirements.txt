@@ -5,6 +5,10 @@ TgCrypto==1.2.5
 # Configuration
 python-dotenv>=1.0,<2
 
+# MongoDB database
+motor>=3.3,<4
+dnspython>=2.6,<3
+
 # Downloading resolved media
 aiohttp>=3.10,<4
 
