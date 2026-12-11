@@ -61,10 +61,14 @@ def normalize_share_url(value: str) -> str:
         raise InvalidDiskWalaUrl("The DiskWala URL must use HTTP or HTTPS.")
 
     if (parsed.hostname or "").lower() not in _ALLOWED_HOSTS:
-        raise InvalidDiskWalaUrl("Only official diskwala.com share links are accepted.")
+        raise InvalidDiskWalaUrl(
+            "Only official diskwala.com share links are accepted."
+        )
 
     if parsed.username or parsed.password:
-        raise InvalidDiskWalaUrl("URLs containing credentials are not accepted.")
+        raise InvalidDiskWalaUrl(
+            "URLs containing credentials are not accepted."
+        )
 
     match = _SHARE_PATH.match(parsed.path)
     if not match:
@@ -75,11 +79,19 @@ def normalize_share_url(value: str) -> str:
     return f"https://diskwala.com/app/{match.group(1)}"
 
 
-def safe_filename(value: Any, fallback: str = "diskwala_video.mp4") -> str:
+def safe_filename(
+    value: Any,
+    fallback: str = "diskwala_video.mp4",
+) -> str:
     """Remove paths, control characters, and unsafe filename characters."""
     name = unquote(str(value or "")).replace("\\", "/").rsplit("/", 1)[-1]
     name = re.sub(r"[\x00-\x1f\x7f]+", "", name)
-    name = re.sub(r"[^\w .()\[\]-]+", "_", name, flags=re.UNICODE)
+    name = re.sub(
+        r"[^\w .()\[\]-]+",
+        "_",
+        name,
+        flags=re.UNICODE,
+    )
     name = name.strip(" .") or fallback
 
     if len(name) > 180:
@@ -94,6 +106,7 @@ def _public_media_url(value: Any) -> str | None:
         return None
 
     value = value.strip()
+
     try:
         parsed = urlsplit(value)
     except ValueError:
@@ -106,6 +119,7 @@ def _public_media_url(value: Any) -> str | None:
         return None
 
     host = parsed.hostname.rstrip(".").lower()
+
     if host == "localhost" or host.endswith(".local"):
         return None
 
@@ -127,6 +141,7 @@ def _find_file_info(payload: Any) -> dict[str, Any] | None:
     """Find fileInfo recursively in a decoded JSON response."""
     if isinstance(payload, dict):
         candidate = payload.get("fileInfo")
+
         if isinstance(candidate, dict):
             return candidate
 
@@ -158,15 +173,19 @@ def _build_result(
     info: dict[str, Any] | None,
 ) -> ResolvedMedia | None:
     media_url = _public_media_url(media_url)
+
     if not media_url:
         return None
 
     info = info or {}
     url_name = Path(unquote(urlsplit(media_url).path)).name
-    name = safe_filename(info.get("name") or url_name or "diskwala_video.mp4")
+    name = safe_filename(
+        info.get("name") or url_name or "diskwala_video.mp4"
+    )
 
     if not Path(name).suffix:
         url_suffix = Path(url_name).suffix
+
         if url_suffix and len(url_suffix) <= 10:
             name += url_suffix
         else:
@@ -186,25 +205,41 @@ def _manual_fallback(share_url: str) -> ResolvedMedia | None:
 
     Supported forms:
       {"SHARE_ID": "https://cdn.example/video.mp4"}
-      {"SHARE_ID": {"url": "https://...", "name": "video.mp4", "size": 123}}
+      {
+        "SHARE_ID": {
+          "url": "https://cdn.example/video.mp4",
+          "name": "video.mp4",
+          "size": 123
+        }
+      }
     """
-    map_file = Path(os.getenv("DISKWALA_MAP_FILE", "diskwala_links.json"))
+    map_file = Path(
+        os.getenv("DISKWALA_MAP_FILE", "diskwala_links.json")
+    )
+
     if not map_file.is_file():
         return None
 
     try:
         data = json.loads(map_file.read_text(encoding="utf-8"))
-        share_id = urlsplit(share_url).path.rstrip("/").rsplit("/", 1)[-1]
+        share_id = (
+            urlsplit(share_url).path.rstrip("/").rsplit("/", 1)[-1]
+        )
         entry = data.get(share_id) or data.get(share_url)
 
         if isinstance(entry, str):
             entry = {"url": entry}
+
         if not isinstance(entry, dict) or not entry.get("url"):
             return None
 
         return _build_result(share_url, entry["url"], entry)
+
     except Exception as exc:
-        log.warning("Could not read DiskWala fallback map: %s", type(exc).__name__)
+        log.warning(
+            "Could not read DiskWala fallback map: %s",
+            type(exc).__name__,
+        )
         return None
 
 
@@ -212,18 +247,94 @@ async def resolve_diskwala(
     share_url: str,
     timeout: int = 75,
 ) -> ResolvedMedia:
-    """Resolve automatically, then try the optional manual JSON fallback."""
-    share_url = normalize_share_url(share_url)
+    """
+    Resolve automatically, then try the optional manual JSON fallback.
 
-    try:
+    The outer timeout covers semaphore waiting, Playwright startup, page
+    navigation, response inspection, and normal browser cleanup.
+    """
+    share_url = normalize_share_url(share_url)
+    timeout = max(20, min(int(timeout), 120))
+
+    async def browser_job() -> ResolvedMedia:
         async with _BROWSER_SEMAPHORE:
             return await _resolve_with_browser(share_url, timeout)
-    except DiskWalaError:
-        fallback = await asyncio.to_thread(_manual_fallback, share_url)
-        if fallback is not None:
-            log.info("Using manual DiskWala fallback for this share")
-            return fallback
+
+    log.info(
+        "DiskWala resolution started; timeout=%s seconds",
+        timeout,
+    )
+
+    try:
+        result = await asyncio.wait_for(
+            browser_job(),
+            timeout=timeout,
+        )
+        log.info("DiskWala resolution succeeded")
+        return result
+
+    except asyncio.CancelledError:
+        log.info("DiskWala resolution was cancelled")
         raise
+
+    except asyncio.TimeoutError as exc:
+        log.error(
+            "DiskWala resolution exceeded %s seconds",
+            timeout,
+        )
+
+        fallback = await asyncio.to_thread(
+            _manual_fallback,
+            share_url,
+        )
+
+        if fallback is not None:
+            log.info(
+                "Using manual DiskWala fallback after resolver timeout"
+            )
+            return fallback
+
+        raise ResolverUnavailable(
+            f"DiskWala resolution timed out after {timeout} seconds. "
+            "Please try again later."
+        ) from exc
+
+    except DiskWalaError as exc:
+        log.warning(
+            "DiskWala resolution failed: %s: %s",
+            type(exc).__name__,
+            exc,
+        )
+
+        fallback = await asyncio.to_thread(
+            _manual_fallback,
+            share_url,
+        )
+
+        if fallback is not None:
+            log.info("Using manual DiskWala fallback")
+            return fallback
+
+        raise
+
+    except Exception as exc:
+        log.exception("Unexpected DiskWala resolver failure")
+
+        fallback = await asyncio.to_thread(
+            _manual_fallback,
+            share_url,
+        )
+
+        if fallback is not None:
+            log.info(
+                "Using manual DiskWala fallback after browser failure"
+            )
+            return fallback
+
+        raise ResolverUnavailable(
+            "The DiskWala browser resolver failed. Check the Render "
+            "logs for the recorded exception."
+        ) from exc
 
 
 async def _resolve_with_browser(
@@ -234,22 +345,29 @@ async def _resolve_with_browser(
         from playwright.async_api import async_playwright
     except ImportError as exc:
         raise ResolverUnavailable(
-            "Playwright is not installed. Install the additional requirements "
-            "and Chromium before using automatic DiskWala resolution."
+            "Playwright is not installed. Install the additional "
+            "requirements and Chromium before using automatic "
+            "DiskWala resolution."
         ) from exc
 
     timeout = max(20, min(int(timeout), 120))
+
     state: dict[str, Any] = {
         "info": None,
         "url": None,
         "http_status": None,
     }
+
     found = asyncio.Event()
     pending: set[asyncio.Task] = set()
     navigation_error: Exception | None = None
 
+    log.info("Starting Playwright for DiskWala resolution")
+
     async with async_playwright() as playwright:
         try:
+            log.info("Launching Chromium")
+
             browser = await playwright.chromium.launch(
                 headless=True,
                 args=[
@@ -258,41 +376,72 @@ async def _resolve_with_browser(
                     "--disable-gpu",
                 ],
             )
+
+            log.info("Chromium started successfully")
+
         except Exception as exc:
+            log.exception("Chromium launch failed")
+
             raise ResolverUnavailable(
-                "Chromium could not start. On Render, use the supplied Dockerfile "
-                "so Chromium and its system dependencies are installed."
+                "Chromium could not start. On Render, use the supplied "
+                "Dockerfile so Chromium and its system dependencies "
+                "are installed."
             ) from exc
 
         try:
-            context = await browser.new_context(accept_downloads=False)
+            context = await browser.new_context(
+                accept_downloads=False
+            )
             page = await context.new_page()
 
             async def inspect_response(response) -> None:
                 try:
                     response_url = response.url
                     content_type = response.headers.get(
-                        "content-type", ""
+                        "content-type",
+                        "",
                     ).lower()
                     resource_type = response.request.resource_type
                     path = urlsplit(response_url).path.lower()
 
-                    if "temp_info" in response_url and response.status >= 400:
+                    if (
+                        "temp_info" in response_url
+                        and response.status >= 400
+                    ):
                         state["http_status"] = response.status
+                        log.warning(
+                            "DiskWala temp_info returned HTTP %s",
+                            response.status,
+                        )
 
                     is_known_media = path.endswith(
-                        (".mp4", ".m4v", ".mov", ".mkv", ".webm", ".m3u8", ".mpd")
+                        (
+                            ".mp4",
+                            ".m4v",
+                            ".mov",
+                            ".mkv",
+                            ".webm",
+                            ".m3u8",
+                            ".mpd",
+                        )
                     )
+
                     is_video_response = (
                         resource_type == "media"
                         and content_type.startswith("video/")
                         and "mp2t" not in content_type
                     )
 
-                    if response.status < 400 and (is_known_media or is_video_response):
+                    if response.status < 400 and (
+                        is_known_media or is_video_response
+                    ):
                         candidate = _public_media_url(response_url)
+
                         if candidate and not state["url"]:
                             state["url"] = candidate
+                            log.info(
+                                "A public media response was detected"
+                            )
                             found.set()
 
                     should_read_json = (
@@ -300,35 +449,54 @@ async def _resolve_with_browser(
                         and "json" in content_type
                         and (
                             "temp_info" in response_url
-                            or ("/api/" in response_url and "/file" in response_url)
+                            or (
+                                "/api/" in response_url
+                                and "/file" in response_url
+                            )
                         )
                     )
+
                     if not should_read_json:
                         return
 
                     payload = await response.json()
                     info = _find_file_info(payload)
+
                     if info is None:
                         return
 
                     state["info"] = info
+                    log.info("DiskWala file metadata was received")
+
                     candidate = _public_media_url(info.get("url"))
+
                     if candidate:
                         state["url"] = candidate
+                        log.info(
+                            "A public media URL was found in metadata"
+                        )
                         found.set()
+
+                except asyncio.CancelledError:
+                    raise
 
                 except Exception:
                     # Individual responses can disappear during navigation.
                     return
 
             def on_response(response) -> None:
-                task = asyncio.create_task(inspect_response(response))
+                task = asyncio.create_task(
+                    inspect_response(response)
+                )
                 pending.add(task)
                 task.add_done_callback(pending.discard)
 
             page.on("response", on_response)
+
             loop = asyncio.get_running_loop()
             deadline = loop.time() + timeout
+
+            log.info("Opening the DiskWala public share page")
 
             try:
                 await page.goto(
@@ -336,34 +504,62 @@ async def _resolve_with_browser(
                     wait_until="domcontentloaded",
                     timeout=min(30, timeout) * 1000,
                 )
+                log.info("DiskWala page navigation completed")
+
             except Exception as exc:
                 navigation_error = exc
+                log.warning(
+                    "DiskWala page navigation failed: %s",
+                    type(exc).__name__,
+                )
 
             if not state["url"]:
-                remaining = max(0.1, deadline - loop.time())
+                remaining = max(
+                    0.1,
+                    deadline - loop.time(),
+                )
+
                 try:
-                    await asyncio.wait_for(found.wait(), timeout=remaining)
+                    await asyncio.wait_for(
+                        found.wait(),
+                        timeout=remaining,
+                    )
                 except asyncio.TimeoutError:
-                    pass
+                    log.warning(
+                        "No public media response arrived before "
+                        "the resolver deadline"
+                    )
 
             # Standard public HTML video elements are also supported.
             if not state["url"]:
-                for selector in ("video[src]", "video source[src]"):
+                for selector in (
+                    "video[src]",
+                    "video source[src]",
+                ):
                     try:
-                        source = await page.locator(selector).first.get_attribute(
-                            "src", timeout=1000
+                        source = await page.locator(
+                            selector
+                        ).first.get_attribute(
+                            "src",
+                            timeout=1000,
                         )
+
                         if source:
                             candidate = _public_media_url(
                                 urljoin(page.url, source)
                             )
+
                             if candidate:
                                 state["url"] = candidate
+                                log.info(
+                                    "A public HTML video source was found"
+                                )
                                 break
+
                     except Exception:
                         pass
 
-            # Give response JSON handlers a short opportunity to supply metadata.
+            # Give JSON response handlers a short opportunity to finish.
             await asyncio.sleep(0.3)
 
             if state["url"]:
@@ -372,6 +568,7 @@ async def _resolve_with_browser(
                     state["url"],
                     state["info"],
                 )
+
                 if result:
                     return result
 
@@ -381,28 +578,59 @@ async def _resolve_with_browser(
                 )
 
             if state["info"] is not None:
-                name = safe_filename(state["info"].get("name"), "this file")
+                name = safe_filename(
+                    state["info"].get("name"),
+                    "this file",
+                )
+
                 raise AppOnlyDiskWala(
-                    f"DiskWala returned metadata for {name}, but no public media "
-                    "URL. This share is app-only or requires authorization. "
-                    "No file was downloaded."
+                    f"DiskWala returned metadata for {name}, but no "
+                    "public media URL. This share is app-only or "
+                    "requires authorization. No file was downloaded."
                 )
 
             if navigation_error is not None:
                 raise ResolverUnavailable(
-                    "The DiskWala public page could not be opened. It may be "
-                    "temporarily unavailable or blocking this hosting provider."
+                    "The DiskWala public page could not be opened. "
+                    "It may be temporarily unavailable or blocking "
+                    "this hosting provider."
                 )
 
             raise AppOnlyDiskWala(
-                "No public downloadable media URL was exposed by DiskWala. "
-                "The share may be app-only, expired, or DiskWala may have "
-                "changed its web page."
+                "No public downloadable media URL was exposed by "
+                "DiskWala. The share may be app-only, expired, or "
+                "DiskWala may have changed its web page."
             )
 
         finally:
             for task in list(pending):
                 task.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-            await browser.close()
+
+            try:
+                if pending:
+                    await asyncio.gather(
+                        *pending,
+                        return_exceptions=True,
+                    )
+            finally:
+                try:
+                    await asyncio.wait_for(
+                        browser.close(),
+                        timeout=5,
+                    )
+                    log.info("Chromium closed successfully")
+
+                except asyncio.TimeoutError:
+                    log.warning(
+                        "Chromium did not close within 5 seconds"
+                    )
+
+                except asyncio.CancelledError:
+                    raise
+
+                except Exception as exc:
+                    # Cleanup must not hide the original resolution error.
+                    log.warning(
+                        "Chromium cleanup failed: %s",
+                        type(exc).__name__,
+                    )
