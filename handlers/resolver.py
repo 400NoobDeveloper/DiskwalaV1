@@ -27,8 +27,8 @@ Diskwala links:
       "headers": {"Referer": "https://diskwala.com/"}
     }
 
-  Transient failures (HTTP 502, 503, 504) are retried up to API_RETRY_ATTEMPTS times,
-  because a cold-starting Render service answers 503 while it boots.
+  Transient failures (HTTP 502, 503, 504) are retried, because a cold-starting
+  Render service answers 503 while its container boots.
 
 Direct links:
   Any public http or https link that points straight to a file.
@@ -42,7 +42,7 @@ Public functions:
   parse_cookie_text(text)          -> cookie header string or None
   check_terabox_cookie(text)       -> (ok, message)
   check_diskwala_key(api_key)      -> (ok, message)
-  diskwala_api_status()            -> (ok, message)   # for /bsetting or startup logs
+  diskwala_api_status()            -> (ok, message)
 """
 
 import asyncio
@@ -186,7 +186,7 @@ class _RetryableStatus(Exception):
 
 
 # ===========================================================================
-# Small helpers (use toolkits when available, local fallback otherwise)
+# Small helpers
 # ===========================================================================
 
 _BAD_NAME_CHARS = re.compile(r'[\\/:*?"<>|\r\n\t]+')
@@ -198,13 +198,6 @@ _IMAGE_EXT = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif")
 
 
 def _clean_name(name):
-    helper = getattr(toolkits, "clean_filename", None)
-    if callable(helper):
-        try:
-            return helper(name)
-        except Exception:
-            pass
-
     name = unquote(str(name or "")).strip()
     name = _BAD_NAME_CHARS.sub("_", name)
     name = re.sub(r"\s+", " ", name).strip(" .")
@@ -220,18 +213,6 @@ def _clean_name(name):
 
 
 def _media_type(name, content_type=""):
-    helper = getattr(toolkits, "media_type", None)
-    if callable(helper):
-        try:
-            return helper(name, content_type)
-        except TypeError:
-            try:
-                return helper(name)
-            except Exception:
-                pass
-        except Exception:
-            pass
-
     lower = (name or "").lower()
     ctype = (content_type or "").lower()
     if lower.endswith(_VIDEO_EXT) or ctype.startswith("video/"):
@@ -294,7 +275,7 @@ def source_of(url):
 
 
 def is_supported(text):
-    """Find the first link in text. Returns (source, url); source is None if not supported."""
+    """Find the first link in text. Returns (source, url); source is None if no link."""
     match = _URL_IN_TEXT.search(text or "")
 
     if not match:
@@ -348,3 +329,38 @@ async def _ensure_public_url(url):
 
 
 # ===========================================================================
+# Terabox
+# ===========================================================================
+
+def parse_cookie_text(text):
+    """
+    Accepts:
+      a) plain ndus value
+      b) "ndus=VALUE" or a full cookie header "a=b; ndus=VALUE"
+      c) cookies.txt in Netscape format
+
+    Returns a cookie header string containing ndus, or None.
+    """
+    text = (text or "").strip()
+
+    if not text:
+        return None
+
+    cookies = {}
+
+    for line in text.splitlines():
+        line = line.strip()
+
+        if not line or (line.startswith("#") and not line.startswith("#HttpOnly_")):
+            continue
+
+        parts = line.split("\t")
+
+        if len(parts) >= 7:
+            domain = parts[0].replace("#HttpOnly_", "").lstrip(".").lower()
+
+            if _host_matches(domain, TERABOX_DOMAINS):
+                cookies[parts[5].strip()] = parts[6].strip()
+
+    if not cookies and "=" in text:
+        for pair in re
