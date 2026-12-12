@@ -3,13 +3,6 @@ handlers/uploader.py
 
 Resolve links, download files and upload them to Telegram.
 
-Flow:
-  on_message       -> a private message containing links
-  force_sub_prompt -> when force_sub_channel is set and the user has not joined
-  run_job          -> one job per user message, queued by the QUEUE semaphore
-  process_item     -> probe, download, upload one file
-  deliver_file     -> send it, or split it into numbered parts when too big
-
 Public names used by handlers/callback.py:
   run_job(client, user, chat_id, url, reply_to=None)
   is_member(client, user_id)
@@ -31,16 +24,9 @@ import time
 import uuid
 
 from pyrogram import enums, filters
-from pyrogram.errors import (
-    FloodWait,
-    MessageNotModified,
-    UserNotParticipant,
-)
+from pyrogram.errors import FloodWait, MessageNotModified, UserNotParticipant
 from pyrogram.handlers import MessageHandler
-from pyrogram.types import (
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-)
+from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from core import client as core_client
 from core import dbmain
@@ -49,18 +35,18 @@ from handlers import download, resolver, toolkits
 log = logging.getLogger("uploader")
 
 # ---------------------------------------------------------------------------
-# Module state
+# State and constants
 # ---------------------------------------------------------------------------
 
-JOBS = {}          # job_id -> job dict, removed when the job finishes
-PENDING = {}       # user_id -> links, held while waiting for a force-sub join
-BUSY = set()       # user ids with a running or queued job
+JOBS = {}      # job_id -> job dict
+PENDING = {}   # user_id -> links, held while waiting for a force-sub join
+BUSY = set()   # user ids with a running or queued job
 
 PM = enums.ParseMode.DISABLED
 
 URL_REGEX = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 
-MAX_FLOOD_RETRIES = 5      # telegram_call gives up after this many FloodWaits
+MAX_FLOOD_RETRIES = 5
 
 MEDIA_EMOJI = {
     "video": "🎬",
@@ -70,60 +56,40 @@ MEDIA_EMOJI = {
 }
 
 
-# ---------------------------------------------------------------------------
-# Environment settings
-# ---------------------------------------------------------------------------
-
 def _read_int_env(name, default, minimum=1):
-    """
-    Read a positive integer from the environment.
-    A bad or out-of-range value is reported and the default is used,
-    so a typo never stops the bot from starting.
-    """
+    """Read a positive integer from the environment. A bad value warns and uses the default."""
     raw = (os.getenv(name, "") or "").strip()
-
     if not raw:
         return default
-
     try:
         value = int(raw)
     except ValueError:
         log.warning("%s is '%s', not a number. Using %s.", name, raw, default)
         return default
-
     if value < minimum:
         log.warning("%s is %s, below %s. Using %s.", name, value, minimum, default)
         return minimum
-
     return value
 
 
 MAX_CONCURRENT = _read_int_env("MAX_CONCURRENT_DOWNLOADS", 3, minimum=1)
 
-MAX_FILE_SIZE = _read_int_env(
-    "MAX_FILE_SIZE",
-    8589934592,           # 8 GiB
-    minimum=1024 * 1024,  # anything smaller is almost certainly a typo
-)
+MAX_FILE_SIZE = _read_int_env("MAX_FILE_SIZE", 8589934592, minimum=1024 * 1024)
 
 QUEUE = asyncio.Semaphore(MAX_CONCURRENT)
 
 
 # ---------------------------------------------------------------------------
-# Link handling
+# Links
 # ---------------------------------------------------------------------------
 
 def extract_links(text):
     """Return the http/https links in a message, de-duplicated, in order."""
     links = []
-
     for match in URL_REGEX.finditer(text or ""):
         url = match.group(0).rstrip(".,)]}>")
-
-        # source_of() returns None only for links that are not http or https.
         if resolver.source_of(url) and url not in links:
             links.append(url)
-
     return links
 
 
@@ -144,11 +110,8 @@ async def telegram_call(function, *args, **kwargs):
             return await function(*args, **kwargs)
         except FloodWait as exc:
             wait = int(exc.value) + 1
-            log.info("FloodWait %ss, retry %s of %s",
-                     wait, attempt + 1, MAX_FLOOD_RETRIES)
+            log.info("FloodWait %ss, retry %s of %s", wait, attempt + 1, MAX_FLOOD_RETRIES)
             await asyncio.sleep(wait)
-
-    # Last attempt outside the retry wrapper, so the caller sees the real error.
     return await function(*args, **kwargs)
 
 
@@ -158,12 +121,9 @@ async def update_status(job, text, force=False, buttons=True):
 
     if not force and now - job["last_edit"] < toolkits.PROGRESS_INTERVAL:
         return
-
     if job["last_text"] == text:
         return
-
     message = job.get("message")
-
     if not message:
         return
 
@@ -177,10 +137,8 @@ async def update_status(job, text, force=False, buttons=True):
             reply_markup=cancel_markup(job["id"]) if buttons else None,
         )
         job["last_text"] = text
-
     except MessageNotModified:
         pass
-
     except Exception as exc:
         log.warning("Status update failed: %s", type(exc).__name__)
 
@@ -192,9 +150,7 @@ def make_progress(job, action, name):
     async def progress(current, total):
         if job["cancel"].is_set():
             raise asyncio.CancelledError()
-
         speed, eta = meter.stats(current, total)
-
         await update_status(job, toolkits.progress_text(
             action=action,
             name=name,
@@ -221,17 +177,13 @@ async def is_member(client, user_id):
     try:
         if str(channel).lstrip("-").isdigit():
             channel = int(channel)
-
         member = await client.get_chat_member(channel, user_id)
-
         return member.status not in (
             enums.ChatMemberStatus.LEFT,
             enums.ChatMemberStatus.BANNED,
         )
-
     except UserNotParticipant:
         return False
-
     except Exception:
         log.exception("Force subscription check failed")
         return False
@@ -239,12 +191,9 @@ async def is_member(client, user_id):
 
 async def force_sub_prompt(client, message, links):
     """Remember the links and ask the user to join the channel."""
-    user_id = message.from_user.id
-
-    PENDING[user_id] = links
+    PENDING[message.from_user.id] = links
 
     channel = await dbmain.get_bot_setting("force_sub_channel")
-
     rows = []
 
     try:
@@ -252,15 +201,9 @@ async def force_sub_prompt(client, message, links):
             invite = "https://t.me/" + str(channel).lstrip("@")
         else:
             chat = await client.get_chat(int(channel))
-
-            if chat.username:
-                invite = "https://t.me/" + chat.username
-            else:
-                invite = chat.invite_link
-
+            invite = "https://t.me/" + chat.username if chat.username else chat.invite_link
         if invite:
             rows.append([InlineKeyboardButton("📢 Join Channel", url=invite)])
-
     except Exception as exc:
         log.warning("Invite link failed: %s", type(exc).__name__)
 
@@ -280,20 +223,16 @@ def take_pending(user_id):
 def cancel_job(job_id, user_id):
     """Cancel a job. Only its owner or an admin may cancel it."""
     job = JOBS.get(job_id)
-
     if not job:
         return False
-
     if job["user_id"] != user_id and not toolkits.is_admin(user_id):
         return False
 
     job["cancel"].set()
 
     task = job.get("task")
-
     if task and not task.done():
         task.cancel()
-
     return True
 
 
@@ -304,36 +243,28 @@ def cancel_job(job_id, user_id):
 async def send_media(client, job, item, path, settings):
     """Send one file as video, audio, photo or document. Returns the Message or None."""
     name = toolkits.clean_filename(item["name"])
-
     size = await asyncio.to_thread(os.path.getsize, path)
 
-    emoji = MEDIA_EMOJI.get(item.get("media"), "📄")
-
     caption = (
-        emoji + " " + name + "\n\n"
+        MEDIA_EMOJI.get(item.get("media"), "📄") + " " + name + "\n\n"
         + "📦 Size: " + toolkits.human_size(size)
     )
-
     progress = make_progress(job, "📤 Uploading", name)
-
     thumbs = {}
 
     try:
         if item.get("media") == "video":
-            metadata = await asyncio.to_thread(toolkits.video_meta, path)
-
-            duration = int(metadata.get("duration") or 0)
-            width = int(metadata.get("width") or 0)
-            height = int(metadata.get("height") or 0)
+            meta = await asyncio.to_thread(toolkits.video_meta, path)
+            duration = int(meta.get("duration") or 0)
+            width = int(meta.get("width") or 0)
+            height = int(meta.get("height") or 0)
 
             if duration:
                 caption += "\n⏱ Duration: " + toolkits.human_time(duration)
 
             try:
                 thumbs = await toolkits.make_thumbs(
-                    path,
-                    duration,
-                    settings.get("thumb_quality", "normal"),
+                    path, duration, settings.get("thumb_quality", "normal")
                 )
             except Exception as exc:
                 log.warning("Thumbnail creation failed: %s", type(exc).__name__)
@@ -357,21 +288,13 @@ async def send_media(client, job, item, path, settings):
                         supports_streaming=True,
                         progress=progress,
                     )
-
                     if result:
                         return result
-
                 except asyncio.CancelledError:
                     raise
-
                 except Exception as exc:
                     log.warning("Video upload failed: %s", type(exc).__name__)
-
-                    await update_status(
-                        job,
-                        "Video upload failed.\nTrying as document...",
-                        force=True,
-                    )
+                    await update_status(job, "Video upload failed.\nTrying as document...", force=True)
 
         elif item.get("media") == "audio":
             return await telegram_call(
@@ -411,7 +334,6 @@ async def send_media(client, job, item, path, settings):
 
     finally:
         await asyncio.to_thread(toolkits.drop_thumbs, thumbs)
-
         for suffix in (".frame.jpg", ".thumb.jpg"):
             await asyncio.to_thread(toolkits.remove_file, path + suffix)
 
@@ -419,12 +341,9 @@ async def send_media(client, job, item, path, settings):
 async def deliver_file(client, job, item, path, settings):
     """
     Send the file, or split it into numbered documents when it is over the limit.
-
-    The limit comes from core_client.get_limit(), so Premium mode (4000 MiB)
-    is actually used. Previously this was hardcoded to LIMIT_NORMAL.
+    The limit comes from core_client.get_limit(), so Premium mode (4000 MiB) is used.
     """
     size = await asyncio.to_thread(os.path.getsize, path)
-
     limit, premium = await core_client.get_limit()
 
     if premium:
@@ -436,10 +355,8 @@ async def deliver_file(client, job, item, path, settings):
 
     if size <= limit:
         result = await send_media(client, job, item, path, settings)
-
         if not result:
             raise RuntimeError("Telegram upload failed.")
-
         return
 
     ranges = toolkits.part_ranges(size, limit)
@@ -466,7 +383,6 @@ async def deliver_file(client, job, item, path, settings):
             part_item["size"] = end - start + 1
 
             result = await send_media(client, job, part_item, part_path, settings)
-
             if not result:
                 raise RuntimeError("Part upload failed.")
 
@@ -489,7 +405,6 @@ async def deliver_file(client, job, item, path, settings):
 async def process_item(client, job, item, settings):
     """Probe, download, upload and clean up one file."""
     name = toolkits.clean_filename(item.get("name") or "video.mp4")
-
     item["name"] = name
 
     path = toolkits.new_temp_path(job["id"], name)
@@ -503,17 +418,33 @@ async def process_item(client, job, item, settings):
         content_type = (info.get("content_type") or "").lower()
 
         if content_type.startswith(("text/html", "application/xhtml+xml")):
-            raise download.DownloadError(
-                "The server returned a web page, not a downloadable file."
-            )
+            raise download.DownloadError("The server returned a web page, not a downloadable file.")
 
         if size <= 0:
             raise download.DownloadError("The server did not provide a file size.")
 
         if size > MAX_FILE_SIZE:
             raise download.DownloadError(
-                "File exceeds the configured size limit: "
-                + toolkits.human_size(MAX_FILE_SIZE)
+                "File exceeds the configured size limit: " + toolkits.human_size(MAX_FILE_SIZE)
             )
 
-        if not await
+        if not await asyncio.to_thread(toolkits.disk_fits, size):
+            raise download.DownloadError("Not enough server storage.")
+
+        item["size"] = size
+
+        if content_type.startswith("video/"):
+            item["media"] = "video"
+
+        await update_status(
+            job,
+            "📥 Downloading\n" + name + "\n📦 " + toolkits.human_size(size),
+            force=True,
+        )
+
+        item = await download.download(
+            item=item,
+            path=path,
+            start=0,
+            end=size - 1,
+            connections=
