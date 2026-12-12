@@ -1,14 +1,14 @@
 """
 handlers/uploader.py
 
-Resolve links, download files and upload them directly to Telegram.
+Resolve links, download files and upload them to Telegram.
 
 Flow:
-  on_message      -> a private message containing links
-  force_sub_prompt -> when the force-sub channel is set and the user has not joined
-  run_job         -> one job per user message, queued by the QUEUE semaphore
-  process_item    -> probe, download, upload one file
-  deliver_file    -> send it, or split it into numbered parts when it is too big
+  on_message       -> a private message containing links
+  force_sub_prompt -> when force_sub_channel is set and the user has not joined
+  run_job          -> one job per user message, queued by the QUEUE semaphore
+  process_item     -> probe, download, upload one file
+  deliver_file     -> send it, or split it into numbered parts when too big
 
 Public names used by handlers/callback.py:
   run_job(client, user, chat_id, url, reply_to=None)
@@ -18,7 +18,7 @@ Public names used by handlers/callback.py:
   JOBS
   register(app)
 
-Environment variables (both optional):
+Optional environment variables:
   MAX_CONCURRENT_DOWNLOADS  default 3
   MAX_FILE_SIZE             default 8589934592 (8 GiB)
 """
@@ -62,7 +62,6 @@ URL_REGEX = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 
 MAX_FLOOD_RETRIES = 5      # telegram_call gives up after this many FloodWaits
 
-# Emoji per media type, used in the caption.
 MEDIA_EMOJI = {
     "video": "🎬",
     "audio": "🎵",
@@ -103,7 +102,7 @@ MAX_CONCURRENT = _read_int_env("MAX_CONCURRENT_DOWNLOADS", 3, minimum=1)
 
 MAX_FILE_SIZE = _read_int_env(
     "MAX_FILE_SIZE",
-    8589934592,          # 8 GiB
+    8589934592,           # 8 GiB
     minimum=1024 * 1024,  # anything smaller is almost certainly a typo
 )
 
@@ -149,7 +148,7 @@ async def telegram_call(function, *args, **kwargs):
                      wait, attempt + 1, MAX_FLOOD_RETRIES)
             await asyncio.sleep(wait)
 
-    # Last attempt without the retry wrapper, so the caller sees the real error.
+    # Last attempt outside the retry wrapper, so the caller sees the real error.
     return await function(*args, **kwargs)
 
 
@@ -420,4 +419,101 @@ async def send_media(client, job, item, path, settings):
 async def deliver_file(client, job, item, path, settings):
     """
     Send the file, or split it into numbered documents when it is over the limit.
-    The limit comes from core_client.get_limit(), so Premium mode (4000 MiB
+
+    The limit comes from core_client.get_limit(), so Premium mode (4000 MiB)
+    is actually used. Previously this was hardcoded to LIMIT_NORMAL.
+    """
+    size = await asyncio.to_thread(os.path.getsize, path)
+
+    limit, premium = await core_client.get_limit()
+
+    if premium:
+        await update_status(
+            job,
+            "📤 Uploading (Premium mode, " + toolkits.human_size(limit) + " per file)",
+            force=True,
+        )
+
+    if size <= limit:
+        result = await send_media(client, job, item, path, settings)
+
+        if not result:
+            raise RuntimeError("Telegram upload failed.")
+
+        return
+
+    ranges = toolkits.part_ranges(size, limit)
+
+    for index, start, end in ranges:
+        if job["cancel"].is_set():
+            raise asyncio.CancelledError()
+
+        part_name = toolkits.part_name(item["name"], index)
+        part_path = toolkits.new_temp_path(job["id"], part_name)
+
+        try:
+            await update_status(
+                job,
+                "✂️ Splitting file\nPart " + str(index) + " of " + str(len(ranges)),
+                force=True,
+            )
+
+            await download.cut_part(path, part_path, start, end, cancel=job["cancel"])
+
+            part_item = dict(item)
+            part_item["name"] = part_name
+            part_item["media"] = "document"
+            part_item["size"] = end - start + 1
+
+            result = await send_media(client, job, part_item, part_path, settings)
+
+            if not result:
+                raise RuntimeError("Part upload failed.")
+
+        finally:
+            await asyncio.to_thread(toolkits.remove_file, part_path)
+
+    await telegram_call(
+        client.send_message,
+        job["chat_id"],
+        "All " + str(len(ranges)) + " parts uploaded.\n"
+        + toolkits.join_help(item["name"], len(ranges)),
+        parse_mode=PM,
+    )
+
+
+# ---------------------------------------------------------------------------
+# One file
+# ---------------------------------------------------------------------------
+
+async def process_item(client, job, item, settings):
+    """Probe, download, upload and clean up one file."""
+    name = toolkits.clean_filename(item.get("name") or "video.mp4")
+
+    item["name"] = name
+
+    path = toolkits.new_temp_path(job["id"], name)
+
+    try:
+        await update_status(job, "🔍 Checking file...\n" + name, force=True)
+
+        info = await download.probe(item)
+
+        size = int(info.get("size") or 0)
+        content_type = (info.get("content_type") or "").lower()
+
+        if content_type.startswith(("text/html", "application/xhtml+xml")):
+            raise download.DownloadError(
+                "The server returned a web page, not a downloadable file."
+            )
+
+        if size <= 0:
+            raise download.DownloadError("The server did not provide a file size.")
+
+        if size > MAX_FILE_SIZE:
+            raise download.DownloadError(
+                "File exceeds the configured size limit: "
+                + toolkits.human_size(MAX_FILE_SIZE)
+            )
+
+        if not await
