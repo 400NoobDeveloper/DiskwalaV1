@@ -1,33 +1,32 @@
-FROM python:3.11-slim-bookworm
+FROM python:3.11-slim
 
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
-    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PORT=8080
 
 WORKDIR /app
 
-# ffmpeg is used for public HLS streams and video metadata.
-# build-essential allows Python packages to compile if no wheel is available.
+# System packages: ffmpeg for thumbnails and previews. aria2 is optional and not used by the code.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        ffmpeg \
-        ca-certificates \
-        build-essential \
+    && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Python dependencies first so Docker can cache this layer.
-COPY requirements.txt ./
+# Install Python packages first so this layer is cached.
+# Build tools are added only if a wheel is missing (for example TgCrypto
+# on an unusual CPU) and are removed in the same layer.
+COPY requirements.txt .
+RUN pip install --only-binary=TgCrypto -r requirements.txt \
+    || ( apt-get update \
+         && apt-get install -y --no-install-recommends gcc libc6-dev \
+         && pip install -r requirements.txt \
+         && apt-get purge -y --auto-remove gcc libc6-dev \
+         && rm -rf /var/lib/apt/lists/* )
 
-RUN python -m pip install --upgrade pip \
-    && pip install --no-cache-dir -r requirements.txt
-
-# Install Chromium together with its required Linux libraries.
-RUN python -m playwright install --with-deps chromium \
-    && rm -rf /var/lib/apt/lists/*
-
-# Copy the rest of the bot, including bot.py, core, handlers and plugins.
+# Copy the code.
 COPY . .
 
-# Start your existing bot entry point.
-CMD ["python", "-u", "bot.py"]
+EXPOSE 8080
+
+CMD ["python3", "bot.py"]
