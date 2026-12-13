@@ -2,12 +2,326 @@
 # DISKWALA RESOLVER
 # ===========================================================================
 
+import asyncio
+import ipaddress
 import json
+import logging
+import os
 import random
+import re
+import socket
 import time
 from email.utils import parsedate_to_datetime
+from urllib.parse import parse_qs, unquote, urlparse
 
-from handlers import download
+import aiohttp
+
+from core import dbmain
+from handlers import download, toolkits
+
+log = logging.getLogger("resolver")
+
+USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) DiskwalaBot/1.0"
+
+# Add more Diskwala domains here if needed. Sub-domains are accepted too.
+DISKWALA_DOMAINS = (
+    "diskwala.com",
+)
+
+DISKWALA_NAME_KEYS = (
+    "file_name",
+    "fileName",
+    "filename",
+    "name",
+    "title",
+)
+
+DISKWALA_SIZE_KEYS = (
+    "file_size",
+    "fileSize",
+    "size",
+    "size_bytes",
+    "sizeBytes",
+    "length",
+)
+
+_FILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,}$")
+_FILE_ID_QUERY_KEYS = ("id", "file", "file_id", "fileId", "key")
+_FILE_ID_SKIP = {
+    "app", "file", "files", "f", "d", "v", "s", "share", "view",
+    "download", "watch", "embed", "folder", "index.html",
+}
+
+
+# ===========================================================================
+# ERRORS
+# ===========================================================================
+
+class ResolveError(Exception):
+    """A link could not be resolved. The message is safe to show the user."""
+
+
+class DiskwalaApiMissing(ResolveError):
+    """The Diskwala resolver API URL or key is not configured."""
+
+
+# ===========================================================================
+# HELPERS
+# ===========================================================================
+
+def _host_matches(host, domains):
+    host = (host or "").lower().rstrip(".")
+
+    if not host:
+        return False
+
+    for domain in domains:
+        domain = domain.lower()
+
+        if host == domain or host.endswith("." + domain):
+            return True
+
+    return False
+
+
+def _diskwala_file_id(url):
+    """Return the file id from a Diskwala share link, or None."""
+
+    try:
+        parsed = urlparse(str(url))
+    except ValueError:
+        return None
+
+    query = parse_qs(parsed.query)
+
+    for key in _FILE_ID_QUERY_KEYS:
+        for value in query.get(key, []):
+            if _FILE_ID_RE.match(value):
+                return value
+
+    segments = [
+        unquote(part)
+        for part in parsed.path.split("/")
+        if part
+    ]
+
+    for segment in reversed(segments):
+        if segment.lower() in _FILE_ID_SKIP:
+            continue
+
+        if _FILE_ID_RE.match(segment):
+            return segment
+
+    return None
+
+
+def _diskwala_api_url():
+    """
+    Resolver endpoint from the environment.
+    Set DISKWALA_API_URL to the HTTPS endpoint shown in the
+    Diskwala dashboard.
+    """
+
+    value = os.environ.get("DISKWALA_API_URL", "").strip()
+
+    if not value:
+        raise DiskwalaApiMissing(
+            "Diskwala resolver URL is not configured. "
+            "Set DISKWALA_API_URL."
+        )
+
+    return value
+
+
+async def _diskwala_api_key():
+    """Diskwala API key saved from /bsetting (stored in MongoDB)."""
+
+    value = await dbmain.get_bot_setting("diskwala_api")
+
+    value = str(value or "").strip()
+
+    if not value:
+        raise DiskwalaApiMissing(
+            "Diskwala API key is not set. "
+            "Admin: use /bsetting to add it."
+        )
+
+    return value
+
+
+def _is_blocked_error(exc):
+    message = str(exc).lower()
+
+    return "private" in message or "local" in message
+
+
+async def _ensure_public_url(url):
+    """Reject URLs that point to private or local addresses."""
+
+    parsed = urlparse(str(url))
+
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ResolveError("The URL must use http or https.")
+
+    host = parsed.hostname
+
+    if not host:
+        raise ResolveError("The URL has no hostname.")
+
+    try:
+        ipaddress.ip_address(host)
+
+    except ValueError:
+        pass
+
+    else:
+        if not download._ip_is_public(host):
+            raise ResolveError("The URL points to a private address.")
+
+        return
+
+    loop = asyncio.get_running_loop()
+
+    try:
+        records = await loop.getaddrinfo(
+            host,
+            parsed.port or 443,
+            type=socket.SOCK_STREAM,
+        )
+
+    except OSError:
+        raise ResolveError("Could not look up the server address.")
+
+    if not records:
+        raise ResolveError("Could not look up the server address.")
+
+    for record in records:
+        if not download._ip_is_public(record[4][0]):
+            raise ResolveError(
+                "The URL points to a private address."
+            )
+
+
+def _walk_json(data, _depth=0):
+    """Yield every dict inside a JSON structure."""
+
+    if _depth > 12:
+        return
+
+    if isinstance(data, dict):
+        yield data
+
+        for value in data.values():
+            yield from _walk_json(value, _depth + 1)
+
+    elif isinstance(data, list):
+        for value in data:
+            yield from _walk_json(value, _depth + 1)
+
+
+def _find_first_string(data, keys):
+    for key in keys:
+        for node in _walk_json(data):
+            value = node.get(key)
+
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+
+    return None
+
+
+def _find_first_int(data, keys):
+    for key in keys:
+        for node in _walk_json(data):
+            value = node.get(key)
+
+            if isinstance(value, bool):
+                continue
+
+            if isinstance(value, (int, float)) and value >= 0:
+                return int(value)
+
+            if isinstance(value, str) and value.strip().isdigit():
+                return int(value.strip())
+
+    return 0
+
+
+def _find_download_headers(data):
+    """Optional request headers supplied by the resolver."""
+
+    for key in ("headers", "download_headers", "downloadHeaders"):
+        for node in _walk_json(data):
+            value = node.get(key)
+
+            if isinstance(value, dict):
+                return {
+                    str(k): str(v)
+                    for k, v in value.items()
+                    if isinstance(v, (str, int))
+                }
+
+    return {}
+
+
+def _clean_name(name):
+    return toolkits.clean_filename(name, fallback="video.mp4")
+
+
+def _filename_from_content_disposition(value):
+    if not value:
+        return None
+
+    match = re.search(
+        r"filename\*\s*=\s*[^']*'[^']*'([^;]+)",
+        value,
+        re.IGNORECASE,
+    )
+
+    if match:
+        name = unquote(match.group(1).strip().strip('"'))
+
+        if name:
+            return _clean_name(name)
+
+    match = re.search(
+        r'filename\s*=\s*"?([^";]+)"?',
+        value,
+        re.IGNORECASE,
+    )
+
+    if match:
+        name = match.group(1).strip()
+
+        if name:
+            return _clean_name(name)
+
+    return None
+
+
+def _item(
+    name,
+    size,
+    url,
+    headers,
+    source,
+    folder="",
+    ref=None,
+    content_type="",
+):
+    """Build the item dict used by download.py and uploader.py."""
+
+    return {
+        "name": name,
+        "size": int(size or 0),
+        "url": url,
+        "headers": dict(headers or {}),
+        "source": source,
+        "folder": folder or "",
+        "ref": dict(ref or {}),
+        "content_type": content_type or "",
+        "media": toolkits.media_type(name, content_type or ""),
+    }
 
 
 class DiskwalaResolver:
@@ -337,7 +651,7 @@ class DiskwalaResolver:
 
                 except aiohttp.ClientConnectorError as exc:
 
-                    if download._is_blocked_error(exc):
+                    if _is_blocked_error(exc):
                         raise ResolveError(
                             "Resolver address is not public."
                         )
@@ -541,9 +855,9 @@ class DiskwalaResolver:
         file_id = _diskwala_file_id(share_url)
 
         try:
-            async with download._session(1) as session:
+            async with download._session() as session:
 
-                async with download._open(
+                async with download._Open(
                     session,
                     "GET",
                     share_url,
@@ -740,3 +1054,24 @@ async def _refresh_diskwala(item):
         )
 
         return None
+
+
+# ===========================================================================
+# PUBLIC API (used by uploader.py)
+# ===========================================================================
+
+def source_of(url):
+    """Return "diskwala" if the URL is a supported share link, else None."""
+
+    if DiskwalaResolver.validate_share_url(url):
+        return "diskwala"
+
+    return None
+
+
+async def resolve(url):
+    return await _resolve_diskwala(url)
+
+
+async def refresh_url(item):
+    return await _refresh_diskwala(item)
