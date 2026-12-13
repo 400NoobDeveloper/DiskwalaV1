@@ -23,18 +23,15 @@ RUN pip install --no-cache-dir \
 
 COPY . /app/
 
-RUN test -f /app/config.py || \
-    (echo "ERROR: config.py is missing" && exit 1)
-
 RUN test -f /app/bot.py || \
     (echo "ERROR: bot.py is missing" && exit 1)
 
-RUN python -m py_compile \
-    /app/config.py \
-    /app/bot.py
+RUN python -m compileall -q \
+    /app/bot.py \
+    /app/core \
+    /app/handlers \
+    /app/plugins
 
-RUN mkdir -p /app/downloads
-
-EXPOSE 10000
+EXPOSE 8080
 
 CMD ["python", "-u", "/app/bot.py"]
