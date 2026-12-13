@@ -1,24 +1,26 @@
 """
-DiskWala resolver without an external resolver API key.
+DiskWala resolver.
 
-This resolver opens the public DiskWala page in Chromium and captures:
-- JSON resolver responses
-- XHR/fetch URLs
-- direct media URLs
-- download/stream URLs
-- browser performance resource URLs
+This resolver does not require a DiskWala API key.
 
-Required public functions used by uploader.py:
-    source_of(url)
-    resolve(url)
-    refresh_url(item)
+It opens the real DiskWala share page in Chromium. DiskWala's own
+JavaScript creates the required Appicrypt header. The resolver then
+captures the temp_info response and extracts:
+
+    fileInfo.url
+    fileInfo.name
+    fileInfo.extension
+    fileInfo.size
+    fileInfo.type
 """
 
 import asyncio
 import json
 import logging
 import re
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, unquote, urlparse
+
+from handlers import toolkits
 
 log = logging.getLogger("diskwala-resolver")
 
@@ -38,6 +40,15 @@ DISKWALA_DOMAINS = (
     "filecrush.net",
     "filesadda.com",
     "filesadda.net",
+)
+
+
+TEMP_INFO_MARKERS = (
+    "temp_info",
+    "temp-info",
+    "file/temp",
+    "fileinfo",
+    "file_info",
 )
 
 
@@ -63,11 +74,10 @@ DIRECT_URL_KEYS = (
     "mediaUrl",
     "link",
     "src",
-    "source",
 )
 
 
-FILENAME_KEYS = (
+NAME_KEYS = (
     "name",
     "file_name",
     "fileName",
@@ -93,42 +103,8 @@ SIZE_KEYS = (
 )
 
 
-VIDEO_EXTENSIONS = (
-    ".mp4",
-    ".mkv",
-    ".webm",
-    ".avi",
-    ".mov",
-    ".flv",
-    ".wmv",
-    ".m4v",
-    ".3gp",
-    ".ts",
-    ".m3u8",
-)
-
-
-AUDIO_EXTENSIONS = (
-    ".mp3",
-    ".m4a",
-    ".aac",
-    ".wav",
-    ".flac",
-    ".ogg",
-)
-
-
-IMAGE_EXTENSIONS = (
-    ".jpg",
-    ".jpeg",
-    ".png",
-    ".gif",
-    ".webp",
-)
-
-
 class ResolveError(Exception):
-    """Resolver error safe to display to the user."""
+    """Safe resolver error."""
 
 
 def _host_matches(hostname):
@@ -141,13 +117,11 @@ def _host_matches(hostname):
     )
 
 
-def _is_valid_http_url(value):
-    if not isinstance(value, str):
-        return False
-
-    value = value.strip()
-
-    return value.startswith(("http://", "https://"))
+def _is_http_url(value):
+    return (
+        isinstance(value, str)
+        and value.strip().startswith(("http://", "https://"))
+    )
 
 
 def _walk(value, depth=0):
@@ -168,24 +142,7 @@ def _walk(value, depth=0):
             yield from _walk(child, depth + 1)
 
 
-def _find_url_in_payload(payload):
-    """
-    Search nested JSON for direct URL fields.
-    """
-    for node in _walk(payload):
-        for key in DIRECT_URL_KEYS:
-            value = node.get(key)
-
-            if _is_valid_http_url(value):
-                return value.strip()
-
-    return None
-
-
-def _find_value_in_payload(payload, keys):
-    """
-    Search nested JSON for a string value by key.
-    """
+def _find_value(payload, keys):
     for node in _walk(payload):
         for key in keys:
             value = node.get(key)
@@ -196,11 +153,18 @@ def _find_value_in_payload(payload, keys):
     return None
 
 
-def _find_size_in_payload(payload):
-    """
-    Read file size from fields such as:
-    size, file_size, sizebytes, sizeBytes.
-    """
+def _find_url(payload):
+    for node in _walk(payload):
+        for key in DIRECT_URL_KEYS:
+            value = node.get(key)
+
+            if _is_http_url(value):
+                return value.strip()
+
+    return None
+
+
+def _find_size(payload):
     for node in _walk(payload):
         for key in SIZE_KEYS:
             value = node.get(key)
@@ -214,34 +178,29 @@ def _find_size_in_payload(payload):
             if isinstance(value, float):
                 return max(0, int(value))
 
-            if isinstance(value, str):
-                value = value.strip()
-
-                if value.isdigit():
-                    return int(value)
+            if isinstance(value, str) and value.strip().isdigit():
+                return int(value.strip())
 
     return 0
 
 
 def _safe_filename(filename):
-    """
-    Produce a safe Telegram filename.
-    """
     filename = str(filename or "").strip()
 
     if not filename:
         return "diskwala_video.mp4"
 
-    filename = re.sub(r"[\\/:*?\"<>|]+", "_", filename)
-    filename = re.sub(r"\s+", " ", filename).strip()
+    filename = re.sub(r'[\\/:*?"<>|]+', "_", filename)
+    filename = re.sub(r"\s+", " ", filename)
+    filename = filename.strip()
     filename = filename[:180]
 
     return filename or "diskwala_video.mp4"
 
 
-def _filename_from_payload(payload):
-    filename = _find_value_in_payload(payload, FILENAME_KEYS)
-    extension = _find_value_in_payload(payload, EXTENSION_KEYS)
+def _make_filename(payload):
+    filename = _find_value(payload, NAME_KEYS)
+    extension = _find_value(payload, EXTENSION_KEYS)
 
     filename = _safe_filename(filename)
 
@@ -254,105 +213,169 @@ def _filename_from_payload(payload):
     return filename
 
 
-def _media_type(filename, content_type=""):
-    """
-    Return the media type expected by uploader.py.
-    """
+def _detect_media_type(filename, content_type=""):
     filename_lower = filename.lower()
     content_type = (content_type or "").lower()
 
-    if "audio/" in content_type:
+    if content_type.startswith("video/"):
+        return "video"
+
+    if content_type.startswith("audio/"):
         return "audio"
 
-    if "image/" in content_type:
+    if content_type.startswith("image/"):
         return "photo"
 
-    if "video/" in content_type:
+    if filename_lower.endswith(
+        (
+            ".mp4",
+            ".mkv",
+            ".webm",
+            ".avi",
+            ".mov",
+            ".flv",
+            ".wmv",
+            ".m4v",
+            ".3gp",
+            ".ts",
+            ".m3u8",
+        )
+    ):
         return "video"
 
-    if filename_lower.endswith(VIDEO_EXTENSIONS):
-        return "video"
-
-    if filename_lower.endswith(AUDIO_EXTENSIONS):
+    if filename_lower.endswith(
+        (
+            ".mp3",
+            ".m4a",
+            ".aac",
+            ".wav",
+            ".flac",
+            ".ogg",
+        )
+    ):
         return "audio"
 
-    if filename_lower.endswith(IMAGE_EXTENSIONS):
+    if filename_lower.endswith(
+        (
+            ".jpg",
+            ".jpeg",
+            ".png",
+            ".gif",
+            ".webp",
+        )
+    ):
         return "photo"
 
     return "document"
 
 
-def _looks_like_media_url(url):
+def _extract_id_from_url(share_url):
     """
-    Check whether a captured browser URL looks like a media/download URL.
+    Extract a DiskWala file ID when possible.
+
+    Supports formats such as:
+        /app/<id>
+        /sharing/link?surl=<id>
+        /share/<id>
+        /d/<id>
+        /view/<id>
+        /f/<id>
+        /s/<id>
     """
-    if not _is_valid_http_url(url):
-        return False
+    parsed = urlparse(share_url)
+    query = parse_qs(parsed.query)
 
-    parsed = urlparse(url)
-    path = parsed.path.lower()
-    full_url = url.lower()
+    for key in (
+        "surl",
+        "id",
+        "file",
+        "file_id",
+        "fileId",
+        "key",
+    ):
+        values = query.get(key)
 
-    # Do not use the public DiskWala page itself.
-    if _host_matches(parsed.hostname):
-        if (
-            "sharing" in path
-            or "share" in path
-            or path.endswith("/")
-        ):
-            return False
+        if values and values[0].strip():
+            return unquote(values[0].strip())
 
-    media_markers = (
-        "/download",
-        "/downloads",
-        "/stream",
-        "/media",
-        "/video",
-        "/file",
-        "/files",
-        "download=",
-        "stream=",
-        "file_url=",
-        "download_url=",
+    parts = [
+        unquote(part.strip())
+        for part in parsed.path.split("/")
+        if part.strip()
+    ]
+
+    if not parts:
+        return None
+
+    known_path_names = {
+        "app",
+        "share",
+        "sharing",
+        "link",
+        "d",
+        "view",
+        "f",
+        "s",
+    }
+
+    for index, part in enumerate(parts):
+        if part.lower() in known_path_names and index + 1 < len(parts):
+            return parts[index + 1]
+
+    # Fallback: use the last path component.
+    return parts[-1]
+
+
+def _is_temp_info_url(url):
+    url_lower = url.lower()
+
+    return any(
+        marker in url_lower
+        for marker in TEMP_INFO_MARKERS
     )
 
-    if any(marker in full_url for marker in media_markers):
+
+def _is_direct_media_url(url, content_type=""):
+    if not _is_http_url(url):
+        return False
+
+    url_lower = url.lower()
+    content_type = (content_type or "").lower()
+
+    if content_type.startswith(("video/", "audio/")):
         return True
 
-    if path.endswith(VIDEO_EXTENSIONS):
+    if any(
+        extension in url_lower
+        for extension in (
+            ".mp4",
+            ".mkv",
+            ".webm",
+            ".avi",
+            ".mov",
+            ".m4v",
+            ".mp3",
+            ".m4a",
+            ".m3u8",
+        )
+    ):
         return True
 
-    if path.endswith(AUDIO_EXTENSIONS):
-        return True
-
-    if path.endswith(IMAGE_EXTENSIONS):
-        return True
-
-    if path.endswith(".bin"):
-        return True
-
-    return False
-
-
-def _clean_url(value):
-    """
-    Clean URLs extracted from plain text.
-    """
-    if not isinstance(value, str):
-        return None
-
-    value = value.strip()
-    value = value.rstrip("),]}>'\"")
-
-    if not _is_valid_http_url(value):
-        return None
-
-    return value
+    return any(
+        marker in url_lower
+        for marker in (
+            "/download",
+            "/stream",
+            "/media",
+            "/video",
+            "/file",
+        )
+    )
 
 
-def _extract_urls_from_text(text):
+def _extract_url_from_text(text):
     if not isinstance(text, str):
-        return []
+        return None
 
     matches = re.findall(
         r"https?://[^\s\"'<>]+",
@@ -360,48 +383,43 @@ def _extract_urls_from_text(text):
         flags=re.IGNORECASE,
     )
 
-    result = []
+    for value in matches:
+        value = value.rstrip("),]}>'\"")
 
-    for match in matches:
-        cleaned = _clean_url(match)
+        if _is_http_url(value):
+            return value
 
-        if cleaned and cleaned not in result:
-            result.append(cleaned)
-
-    return result
+    return None
 
 
-def _make_item(
+def _build_item(
     share_url,
+    payload,
     direct_url,
-    payload=None,
-    cookies=None,
     response_headers=None,
+    cookies=None,
 ):
-    payload = payload or {}
     response_headers = response_headers or {}
+    cookies = cookies or []
 
-    filename = _filename_from_payload(payload)
+    file_info = payload
 
-    size = _find_size_in_payload(payload)
+    if isinstance(payload, dict):
+        file_info = payload.get("fileInfo") or payload
+
+    if not isinstance(file_info, dict):
+        file_info = payload
+
+    filename = _make_filename(file_info)
+    size = _find_size(file_info)
 
     content_type = (
         response_headers.get("content-type")
-        or _find_value_in_payload(
-            payload,
-            (
-                "type",
-                "mime",
-                "mime_type",
-                "mimeType",
-                "content_type",
-                "contentType",
-            ),
-        )
+        or file_info.get("type")
+        or file_info.get("mime")
+        or file_info.get("mimeType")
         or ""
     )
-
-    media = _media_type(filename, content_type)
 
     headers = {
         "User-Agent": USER_AGENT,
@@ -409,20 +427,26 @@ def _make_item(
         "Accept": "*/*",
     }
 
-    origin = f"{urlparse(share_url).scheme}://{urlparse(share_url).netloc}"
+    parsed = urlparse(share_url)
 
-    if origin:
-        headers["Origin"] = origin
-
-    if cookies:
-        cookie_header = "; ".join(
-            f"{cookie['name']}={cookie['value']}"
-            for cookie in cookies
-            if cookie.get("name") and cookie.get("value")
+    if parsed.scheme and parsed.netloc:
+        headers["Origin"] = (
+            f"{parsed.scheme}://{parsed.netloc}"
         )
 
-        if cookie_header:
-            headers["Cookie"] = cookie_header
+    cookie_header = "; ".join(
+        f"{cookie.get('name')}={cookie.get('value')}"
+        for cookie in cookies
+        if cookie.get("name") and cookie.get("value")
+    )
+
+    if cookie_header:
+        headers["Cookie"] = cookie_header
+
+    try:
+        media = toolkits.media_type(filename, content_type)
+    except Exception:
+        media = _detect_media_type(filename, content_type)
 
     return {
         "name": filename,
@@ -435,18 +459,21 @@ def _make_item(
             "share": share_url,
         },
         "content_type": content_type,
-        "media": media,
+        "media": media or _detect_media_type(
+            filename,
+            content_type,
+        ),
     }
 
 
 class DiskwalaResolver:
     """
-    Resolve DiskWala links through the public website.
+    Resolve DiskWala links using the public web application.
 
-    No external DiskWala API key is required.
+    No DiskWala API key is used.
     """
 
-    MAX_WAIT_SECONDS = 60
+    WAIT_SECONDS = 60
 
     @staticmethod
     def validate_share_url(url):
@@ -478,10 +505,11 @@ class DiskwalaResolver:
                 "python -m playwright install chromium"
             ) from exc
 
+        captured_temp_info = []
         captured_payloads = []
-        captured_urls = []
-        captured_response_urls = []
-        captured_request_urls = []
+        captured_media_urls = []
+        captured_requests = []
+        captured_responses = []
 
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(
@@ -506,54 +534,26 @@ class DiskwalaResolver:
 
             page = await context.new_page()
 
-            async def save_candidate_url(url):
-                url = _clean_url(url)
-
-                if not url:
-                    return
-
-                if url in captured_urls:
-                    return
-
-                if _looks_like_media_url(url):
-                    captured_urls.append(url)
-
-                    log.info(
-                        "Possible direct media URL captured: %s",
-                        url,
-                    )
-
-            async def extract_payload_urls(payload):
-                """
-                Recursively inspect every JSON value.
-                """
-                for node in _walk(payload):
-                    for key in DIRECT_URL_KEYS:
-                        value = node.get(key)
-
-                        if _is_valid_http_url(value):
-                            await save_candidate_url(value)
-
-            async def capture_request(request):
+            async def on_request(request):
                 request_url = request.url
 
-                if request_url not in captured_request_urls:
-                    captured_request_urls.append(request_url)
+                captured_requests.append(request_url)
 
-                resource_type = request.resource_type
+                if (
+                    request.resource_type in {
+                        "media",
+                        "xhr",
+                        "fetch",
+                    }
+                    and _is_direct_media_url(request_url)
+                ):
+                    if request_url not in captured_media_urls:
+                        captured_media_urls.append(request_url)
 
-                if resource_type in {
-                    "media",
-                    "xhr",
-                    "fetch",
-                }:
-                    await save_candidate_url(request_url)
-
-            async def capture_response(response):
+            async def on_response(response):
                 response_url = response.url
 
-                if response_url not in captured_response_urls:
-                    captured_response_urls.append(response_url)
+                captured_responses.append(response_url)
 
                 content_type = (
                     response.headers.get("content-type", "")
@@ -562,16 +562,40 @@ class DiskwalaResolver:
 
                 resource_type = response.request.resource_type
 
-                # Direct media response.
+                # Capture real media responses.
                 if (
                     resource_type == "media"
-                    or "video/" in content_type
-                    or "audio/" in content_type
-                    or "application/octet-stream" in content_type
+                    or content_type.startswith("video/")
+                    or content_type.startswith("audio/")
+                    or content_type == "application/octet-stream"
                 ):
-                    await save_candidate_url(response_url)
+                    if response_url not in captured_media_urls:
+                        captured_media_urls.append(response_url)
 
-                # JSON/XHR/fetch response.
+                # The important DiskWala response is normally temp_info.
+                if _is_temp_info_url(response_url):
+                    try:
+                        payload = await response.json()
+
+                        captured_temp_info.append(
+                            {
+                                "url": response_url,
+                                "payload": payload,
+                                "headers": dict(response.headers),
+                            }
+                        )
+
+                        log.info(
+                            "Captured DiskWala temp_info response: %s",
+                            response_url,
+                        )
+
+                    except Exception:
+                        log.exception(
+                            "DiskWala temp_info response was not JSON"
+                        )
+
+                # Inspect all JSON/XHR/fetch responses as fallback.
                 if (
                     "json" in content_type
                     or resource_type in {"xhr", "fetch"}
@@ -581,36 +605,35 @@ class DiskwalaResolver:
 
                         captured_payloads.append(
                             {
-                                "response_url": response_url,
+                                "url": response_url,
                                 "payload": payload,
                                 "headers": dict(response.headers),
                             }
                         )
-
-                        await extract_payload_urls(payload)
 
                     except Exception:
                         pass
 
                 # Plain text fallback.
                 if (
-                    not captured_urls
-                    and resource_type in {"xhr", "fetch"}
+                    resource_type in {"xhr", "fetch"}
+                    and not captured_media_urls
                 ):
                     try:
                         text = await response.text()
+                        media_url = _extract_url_from_text(text)
 
-                        for value in _extract_urls_from_text(text):
-                            await save_candidate_url(value)
+                        if media_url:
+                            captured_media_urls.append(media_url)
 
                     except Exception:
                         pass
 
-            page.on("request", capture_request)
-            page.on("response", capture_response)
+            page.on("request", on_request)
+            page.on("response", on_response)
 
             try:
-                log.info("Opening DiskWala URL: %s", share_url)
+                log.info("Opening DiskWala share page: %s", share_url)
 
                 await page.goto(
                     share_url,
@@ -618,37 +641,29 @@ class DiskwalaResolver:
                     timeout=45_000,
                 )
 
-                # Allow the initial page JavaScript to execute.
-                await page.wait_for_timeout(4_000)
+                # Let DiskWala JavaScript generate Appicrypt and call
+                # the temp_info endpoint.
+                await page.wait_for_timeout(5_000)
 
-                # Some DiskWala pages trigger the real request only after
-                # clicking a button.
-                selectors = (
+                # Some pages require an interaction to start resolution.
+                clickable_selectors = (
                     "button:has-text('Download')",
-                    "button:has-text('download')",
                     "button:has-text('Watch')",
-                    "button:has-text('watch')",
                     "button:has-text('Play')",
-                    "button:has-text('play')",
                     "button:has-text('Open')",
-                    "button:has-text('open')",
                     "a:has-text('Download')",
-                    "a:has-text('download')",
                     "a:has-text('Watch')",
-                    "a:has-text('watch')",
                     "a:has-text('Play')",
-                    "a:has-text('play')",
-                    "[class*='download']",
                     "[id*='download']",
+                    "[class*='download']",
                 )
 
-                for selector in selectors:
+                for selector in clickable_selectors:
                     try:
-                        locator = page.locator(selector)
-                        count = await locator.count()
+                        element = page.locator(selector)
 
-                        if count:
-                            await locator.first.click(
+                        if await element.count() > 0:
+                            await element.first.click(
                                 timeout=3_000,
                                 force=True,
                             )
@@ -658,59 +673,37 @@ class DiskwalaResolver:
                     except Exception:
                         continue
 
-                # Important:
-                # The first response can contain only fileInfo metadata.
-                # Continue waiting for the later download response.
                 deadline = (
                     asyncio.get_running_loop().time()
-                    + self.MAX_WAIT_SECONDS
+                    + self.WAIT_SECONDS
                 )
 
                 while (
                     asyncio.get_running_loop().time() < deadline
-                    and not captured_urls
+                    and not captured_temp_info
+                    and not captured_media_urls
                 ):
                     await page.wait_for_timeout(500)
 
-                # Check resources loaded by the browser.
-                if not captured_urls:
-                    try:
-                        resource_urls = await page.evaluate(
-                            """
-                            () => performance
-                                .getEntriesByType("resource")
-                                .map(entry => entry.name)
-                            """
-                        )
+                # Check browser performance resources.
+                try:
+                    resources = await page.evaluate(
+                        """
+                        () => performance
+                            .getEntriesByType("resource")
+                            .map(entry => entry.name)
+                        """
+                    )
 
-                        for resource_url in resource_urls:
-                            await save_candidate_url(resource_url)
+                    for resource_url in resources:
+                        if _is_direct_media_url(resource_url):
+                            if resource_url not in captured_media_urls:
+                                captured_media_urls.append(
+                                    resource_url
+                                )
 
-                    except Exception:
-                        pass
-
-                # Search page HTML and visible page text.
-                if not captured_urls:
-                    try:
-                        page_html = await page.content()
-
-                        for value in _extract_urls_from_text(page_html):
-                            await save_candidate_url(value)
-
-                    except Exception:
-                        pass
-
-                if not captured_urls:
-                    try:
-                        body_text = await page.locator(
-                            "body"
-                        ).inner_text(timeout=5_000)
-
-                        for value in _extract_urls_from_text(body_text):
-                            await save_candidate_url(value)
-
-                    except Exception:
-                        pass
+                except Exception:
+                    pass
 
             except PlaywrightTimeoutError as exc:
                 raise ResolveError(
@@ -723,93 +716,89 @@ class DiskwalaResolver:
                 await context.close()
                 await browser.close()
 
-        if not captured_urls:
-            response_preview = "{}"
+        # 1. Best result: fileInfo.url from temp_info.
+        for entry in reversed(captured_temp_info):
+            payload = entry["payload"]
 
-            if captured_payloads:
-                try:
-                    response_preview = json.dumps(
-                        captured_payloads[-1]["payload"],
-                        ensure_ascii=False,
-                        default=str,
-                    )[:1_500]
-                except Exception:
-                    response_preview = str(
-                        captured_payloads[-1]
-                    )[:1_500]
+            direct_url = _find_url(payload)
 
-            endpoints = []
-
-            for endpoint in (
-                captured_response_urls
-                + captured_request_urls
-            ):
-                if endpoint not in endpoints:
-                    endpoints.append(endpoint)
-
-            endpoint_preview = "\n".join(endpoints[-30:])
-
-            raise ResolveError(
-                "DiskWala returned metadata, but no direct download URL "
-                "was captured.\n\n"
-                "Last response:\n"
-                f"{response_preview}\n\n"
-                "Captured endpoints:\n"
-                f"{endpoint_preview}"
-            )
-
-        # Prefer URLs that look like actual media/download URLs.
-        direct_url = captured_urls[0]
-
-        for candidate in captured_urls:
-            lower = candidate.lower()
-
-            if any(
-                marker in lower
-                for marker in (
-                    "/download",
-                    "/downloads",
-                    "/stream",
-                    "/media",
-                    "/video",
-                    "/file",
-                    ".mp4",
-                    ".mkv",
-                    ".webm",
-                    ".m3u8",
+            if direct_url:
+                return _build_item(
+                    share_url=share_url,
+                    payload=payload,
+                    direct_url=direct_url,
+                    response_headers=entry.get("headers"),
+                    cookies=cookies,
                 )
-            ):
-                direct_url = candidate
-                break
 
-        # Prefer the latest payload because the first payload is commonly
-        # only the fileInfo metadata object.
-        selected_payload = {}
-        selected_headers = {}
-
+        # 2. Fallback: any JSON response containing a usable URL.
         for entry in reversed(captured_payloads):
             payload = entry["payload"]
 
-            if _find_url_in_payload(payload):
-                selected_payload = payload
-                selected_headers = entry.get("headers") or {}
+            direct_url = _find_url(payload)
+
+            if direct_url:
+                return _build_item(
+                    share_url=share_url,
+                    payload=payload,
+                    direct_url=direct_url,
+                    response_headers=entry.get("headers"),
+                    cookies=cookies,
+                )
+
+        # 3. Fallback: direct media request captured by Chromium.
+        if captured_media_urls:
+            payload = {}
+
+            for entry in reversed(captured_temp_info):
+                payload = entry["payload"]
                 break
 
-        if not selected_payload and captured_payloads:
-            selected_payload = captured_payloads[-1]["payload"]
-            selected_headers = captured_payloads[-1].get("headers") or {}
+            if not payload and captured_payloads:
+                payload = captured_payloads[-1]["payload"]
 
-        return _make_item(
-            share_url=share_url,
-            direct_url=direct_url,
-            payload=selected_payload,
-            cookies=cookies,
-            response_headers=selected_headers,
+            return _build_item(
+                share_url=share_url,
+                payload=payload,
+                direct_url=captured_media_urls[0],
+                cookies=cookies,
+            )
+
+        # 4. Return a useful diagnostic error.
+        preview = "{}"
+
+        if captured_temp_info:
+            preview = json.dumps(
+                captured_temp_info[-1]["payload"],
+                ensure_ascii=False,
+                default=str,
+            )[:2_000]
+
+        elif captured_payloads:
+            preview = json.dumps(
+                captured_payloads[-1]["payload"],
+                ensure_ascii=False,
+                default=str,
+            )[:2_000]
+
+        endpoint_list = []
+
+        for endpoint in captured_responses + captured_requests:
+            if endpoint not in endpoint_list:
+                endpoint_list.append(endpoint)
+
+        endpoint_preview = "\n".join(endpoint_list[-40:])
+
+        raise ResolveError(
+            "DiskWala did not return a usable download URL.\n\n"
+            "The first response may contain only fileInfo metadata.\n\n"
+            f"Response preview:\n{preview}\n\n"
+            f"Captured endpoints:\n{endpoint_preview}"
         )
 
     async def resolve(self, share_url):
         if not self.validate_share_url(share_url):
-            raise ResolveError("Invalid DiskWala share link.")
+            raise ResolveError("Invalid DiskWala share URL.")
 
         item = await self.resolve_with_browser(share_url)
 
@@ -818,7 +807,7 @@ class DiskwalaResolver:
 
 def source_of(url):
     """
-    Return 'diskwala' for DiskWala links.
+    Return diskwala for DiskWala URLs.
     """
     if DiskwalaResolver.validate_share_url(url):
         return "diskwala"
@@ -834,7 +823,7 @@ async def resolve(url):
 
 async def refresh_url(item):
     """
-    Re-resolve an expired direct URL using the original share URL.
+    Re-resolve the original DiskWala share URL if the direct URL expires.
     """
     reference = item.get("ref") or {}
     share_url = reference.get("share")
@@ -843,18 +832,18 @@ async def refresh_url(item):
         return None
 
     try:
-        fresh_items = await resolve(share_url)
+        items = await resolve(share_url)
 
-        if not fresh_items:
+        if not items:
             return None
 
-        fresh = fresh_items[0]
+        fresh = items[0]
         updated = dict(item)
 
         updated["url"] = fresh.get("url")
         updated["headers"] = fresh.get("headers", {})
-        updated["size"] = fresh.get("size") or item.get("size") or 0
         updated["name"] = fresh.get("name") or item.get("name")
+        updated["size"] = fresh.get("size") or item.get("size") or 0
         updated["media"] = fresh.get("media") or item.get("media")
         updated["content_type"] = (
             fresh.get("content_type")
@@ -868,6 +857,5 @@ async def refresh_url(item):
         raise
 
     except Exception:
-        log.exception("Could not refresh DiskWala URL")
-
+        log.exception("DiskWala URL refresh failed")
         return None
