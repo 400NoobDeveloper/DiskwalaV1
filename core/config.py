@@ -1,253 +1,87 @@
+"""
+core/config.py
+
+Reads and validates the environment variables.
+
+Required (the bot starts with only these five):
+  API_ID, API_HASH, BOT_TOKEN, DATABASE_URI, ADMIN_ID
+
+Optional:
+  PORT        health-check web server port (default 8080;
+              Render, Koyeb and Heroku set it for you)
+  LOG_LEVEL   INFO (default), DEBUG, WARNING, ERROR
+
+Everything else (Log Channel, Force Sub Channel, Diskwala API key,
+Terabox cookie, String Session) is set from the bot with /bsetting
+and is stored in MongoDB, not in environment variables.
+
+On a VPS a .env file next to bot.py is loaded when python-dotenv is installed.
+Secrets are never printed. Error messages list variable names only.
+"""
+
 import os
-from pathlib import Path
-from urllib.parse import urlparse
+import re
 
-from dotenv import load_dotenv
-
-
-# ==========================================
-# LOAD ENVIRONMENT VARIABLES
-# ==========================================
-
-BASE_DIR = Path(__file__).resolve().parent
-
-load_dotenv(BASE_DIR / ".env")
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 
 
-# ==========================================
-# HELPER FUNCTIONS
-# ==========================================
+def _env(name):
+    return os.getenv(name, "").strip().strip("\"'").strip()
 
-def get_int(name, default, minimum=1, maximum=None):
-    try:
-        value = int(os.getenv(name, str(default)))
-    except ValueError:
-        value = default
 
-    value = max(minimum, value)
+_missing = []
+_invalid = []
 
-    if maximum is not None:
-        value = min(value, maximum)
 
+def _text(name, check=None, problem="is not valid"):
+    value = _env(name)
+    if not value:
+        _missing.append(name)
+        return ""
+    if check is not None and not check(value):
+        _invalid.append(name + " " + problem)
+        return ""
     return value
 
 
-def get_bool(name, default=False):
-    value = os.getenv(name)
-
-    if value is None:
-        return default
-
-    return value.strip().lower() in (
-        "true",
-        "yes",
-        "1",
-        "on"
-    )
-
-
-# ==========================================
-# APPLICATION SETTINGS
-# ==========================================
-
-APP_NAME = "DiskwalaV1"
-
-DOWNLOAD_DIR = Path(
-    os.getenv(
-        "DOWNLOAD_DIR",
-        str(BASE_DIR / "downloads")
-    )
-).expanduser().resolve()
-
-DOWNLOAD_DIR.mkdir(
-    parents=True,
-    exist_ok=True
-)
-
-
-# ==========================================
-# DOWNLOAD SETTINGS
-# ==========================================
-
-MAX_CONCURRENT_DOWNLOADS = get_int(
-    "MAX_CONCURRENT_DOWNLOADS",
-    4,
-    1,
-    16
-)
-
-MAX_CONCURRENT_UPLOADS = get_int(
-    "MAX_CONCURRENT_UPLOADS",
-    2,
-    1,
-    8
-)
-
-CHUNK_SIZE = get_int(
-    "CHUNK_SIZE_MB",
-    2,
-    1,
-    16
-) * 1024 * 1024
-
-MAX_RETRIES = get_int(
-    "MAX_RETRIES",
-    3,
-    1,
-    10
-)
-
-CONNECT_TIMEOUT = get_int(
-    "CONNECT_TIMEOUT",
-    30
-)
-
-READ_TIMEOUT = get_int(
-    "READ_TIMEOUT",
-    300
-)
-
-MAX_FILE_SIZE = get_int(
-    "MAX_FILE_SIZE_GB",
-    10
-) * 1024 * 1024 * 1024
-
-PROGRESS_INTERVAL = get_int(
-    "PROGRESS_INTERVAL",
-    3
-)
-
-MIN_FREE_SPACE = get_int(
-    "MIN_FREE_SPACE_MB",
-    512
-) * 1024 * 1024
-
-
-# ==========================================
-# OPTIONAL DISKWALA CONFIGURATION
-# ==========================================
-
-DISKWALA_API_URL = os.getenv(
-    "DISKWALA_API_URL",
-    ""
-).strip()
-
-DISKWALA_API_KEY = (
-    os.getenv("DISKWALA_API_KEY", "").strip()
-    or os.getenv("WEBSITE_API_KEY", "").strip()
-)
-
-UPLOAD_FIELD = os.getenv(
-    "UPLOAD_FIELD",
-    "file"
-).strip()
-
-AUTH_HEADER = os.getenv(
-    "AUTH_HEADER",
-    "Authorization"
-).strip()
-
-AUTH_PREFIX = os.getenv(
-    "AUTH_PREFIX",
-    "Bearer"
-).strip()
-
-AUTO_DELETE = get_bool(
-    "AUTO_DELETE",
-    False
-)
-
-
-# ==========================================
-# VALIDATE OPTIONAL UPLOAD URL
-# ==========================================
-
-def valid_upload_url(url):
-    if not url:
-        return False
-
+def _number(name, minimum=1, maximum=None, default=None):
+    value = _env(name)
+    if not value:
+        if default is not None:
+            return default
+        _missing.append(name)
+        return 0
     try:
-        parsed = urlparse(url)
-
-        return (
-            parsed.scheme == "https"
-            and bool(parsed.hostname)
-            and not parsed.username
-            and not parsed.password
-        )
-
+        number = int(value)
     except ValueError:
-        return False
+        _invalid.append(name + " must be a whole number")
+        return 0
+    if number < minimum or (maximum is not None and number > maximum):
+        _invalid.append(name + " is out of range")
+        return 0
+    return number
 
 
-UPLOAD_ENABLED = valid_upload_url(
-    DISKWALA_API_URL
-)
+API_ID = _number("API_ID")
+API_HASH = _text("API_HASH", lambda v: re.fullmatch(r"[0-9A-Za-z]{16,64}", v) is not None,
+                 "must be the API hash from my.telegram.org")
+BOT_TOKEN = _text("BOT_TOKEN", lambda v: re.fullmatch(r"\d{5,}:[A-Za-z0-9_-]{20,}", v) is not None,
+                  "must look like 123456:ABC... (from @BotFather)")
+DATABASE_URI = _text("DATABASE_URI", lambda v: v.startswith(("mongodb://", "mongodb+srv://")),
+                     "must start with mongodb:// or mongodb+srv://")
+ADMIN_ID = _number("ADMIN_ID")
+PORT = _number("PORT", minimum=1, maximum=65535, default=8080)
+LOG_LEVEL = (_env("LOG_LEVEL") or "INFO").upper()
 
-
-# ==========================================
-# HTTP SETTINGS
-# ==========================================
-
-USER_AGENT = (
-    "DiskwalaV1/2.0 "
-    "(Python Media Transfer Client)"
-)
-
-DOWNLOAD_HEADERS = {
-    "User-Agent": USER_AGENT,
-    "Accept": "*/*",
-    "Accept-Encoding": "identity"
-}
-
-
-# ==========================================
-# DISPLAY CONFIGURATION
-# ==========================================
-
-def show_config():
-    print("=" * 50)
-    print(f"Application: {APP_NAME}")
-    print(f"Download directory: {DOWNLOAD_DIR}")
-    print(
-        f"Parallel downloads: "
-        f"{MAX_CONCURRENT_DOWNLOADS}"
-    )
-    print(
-        f"Parallel uploads: "
-        f"{MAX_CONCURRENT_UPLOADS}"
-    )
-    print(
-        f"Chunk size: "
-        f"{CHUNK_SIZE // 1024 // 1024} MB"
-    )
-    print(
-        f"Maximum file size: "
-        f"{MAX_FILE_SIZE // 1024**3} GB"
-    )
-    print(f"Download attempts: {MAX_RETRIES}")
-
-    if UPLOAD_ENABLED:
-        print("Upload mode: ENABLED")
-    else:
-        print("Upload mode: LOCAL DOWNLOAD ONLY")
-
-        if DISKWALA_API_URL:
-            print(
-                "Warning: Invalid upload endpoint."
-            )
-
-        print(
-            "Downloaded files will be saved locally."
-        )
-
-    print(
-        "Website API key: "
-        + (
-            "CONFIGURED"
-            if DISKWALA_API_KEY
-            else "NOT CONFIGURED"
-        )
-    )
-
-    print("=" * 50)
+if _missing or _invalid:
+    lines = ["Configuration error."]
+    if _missing:
+        lines.append("Missing environment variables: " + ", ".join(_missing))
+    if _invalid:
+        lines.append("Invalid: " + "; ".join(_invalid))
+    lines.append("Required: API_ID, API_HASH, BOT_TOKEN, DATABASE_URI, ADMIN_ID")
+    raise SystemExit("\n".join(lines))
