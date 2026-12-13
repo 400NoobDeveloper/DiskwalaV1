@@ -9,3 +9,4 @@ dnspython==2.7.0
 Pillow==10.4.0
 hachoir==3.3.0
 pymediainfo-pyrofork==6.0.2
+playwright==1.57.0
