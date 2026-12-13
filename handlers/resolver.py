@@ -123,11 +123,32 @@ def _diskwala_api_url():
     """
 
     value = os.environ.get("DISKWALA_API_URL", "").strip()
+    value = value.strip("\"'").strip()
 
     if not value:
         raise DiskwalaApiMissing(
             "Diskwala resolver URL is not configured. "
             "Set DISKWALA_API_URL."
+        )
+
+    # Accept a value typed without the scheme, e.g. api.example.com/v1
+    if "://" not in value:
+        value = "https://" + value
+
+    parsed = urlparse(value)
+
+    if parsed.scheme.lower() == "http":
+        raise DiskwalaApiMissing(
+            "DISKWALA_API_URL uses http://. It must start with "
+            "https:// because the API key is sent with every request."
+        )
+
+    host = parsed.hostname or ""
+
+    if parsed.scheme.lower() != "https" or "." not in host:
+        raise DiskwalaApiMissing(
+            "DISKWALA_API_URL is not a valid URL. Set it to the full "
+            "endpoint, like https://host/path (not the API key)."
         )
 
     return value
