@@ -9,10 +9,6 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 
 WORKDIR /app
 
-# Required system packages:
-# - ffmpeg: media information/conversion support
-# - curl and certificates: network requests
-# - Playwright installs Chromium dependencies below
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         ffmpeg \
@@ -35,7 +31,10 @@ RUN python -m pip install --upgrade pip setuptools wheel && \
 
 COPY . /app
 
-RUN mkdir -p /app/downloads /app/temp /app/logs
+RUN mkdir -p \
+    /app/downloads \
+    /app/temp \
+    /app/logs
 
 EXPOSE 8080
 
