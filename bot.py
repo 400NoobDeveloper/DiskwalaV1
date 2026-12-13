@@ -1,187 +1,429 @@
-"""
-bot.py
-
-The only entry point.
-
-Startup order:
-  1. validate config
-  2. delete leftover temp files from an earlier crash
-  3. connect the database
-  4. start the bot client with plugins loaded
-  5. register /settings, /usettings and /bsetting with Telegram
-  6. start the optional user client if a string session is saved
-  7. start the health-check web server on PORT
-  8. idle until SIGTERM or SIGINT
-
-Shutdown (SIGTERM, SIGINT, or a startup error):
-  cancel running jobs, stop the web server, stop the user client,
-  stop the bot client, close the database, delete temp files.
-"""
-
 import asyncio
-import logging
-import signal
 import sys
+import time
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    stream=sys.stdout,
+import aiohttp
+
+from config import (
+    APP_NAME,
+    MAX_CONCURRENT_DOWNLOADS,
+    MAX_CONCURRENT_UPLOADS,
+    CONNECT_TIMEOUT,
+    READ_TIMEOUT,
+    DOWNLOAD_HEADERS,
+    UPLOAD_ENABLED,
+    show_config
 )
-logging.getLogger("pyrogram").setLevel(logging.WARNING)
-logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
 
-log = logging.getLogger("bot")
+from downloader import (
+    download_file,
+    validate_url,
+    format_size,
+    format_time
+)
 
-# Step 1: validate config. Exits with a clear message if a variable is missing.
-from core import config  # noqa: E402
-
-config.validate()
-log.info("Config loaded")
-
-# The event loop must exist before the Pyrogram clients are created.
-LOOP = asyncio.new_event_loop()
-asyncio.set_event_loop(LOOP)
-
-from pyrogram.types import BotCommand  # noqa: E402
-
-from core import client as core_client  # noqa: E402
-from core import dbmain  # noqa: E402
-from handlers import callback, toolkits, uploader  # noqa: E402
-
-COMMANDS = [
-    BotCommand("settings", "Help and general settings"),
-    BotCommand("usettings", "Your download settings"),
-    BotCommand("bsetting", "Bot settings (admin only)"),
-]
-
-STOP = asyncio.Event()
-_started = {"web": False, "bot": False, "db": False}
+from uploader import upload_file
 
 
-def _on_signal(signame):
-    log.info("Received %s, shutting down", signame)
-    LOOP.call_soon_threadsafe(STOP.set)
+# ==========================================
+# PROCESS SINGLE LINK
+# ==========================================
 
+async def process_link(
+    index,
+    url,
+    download_session,
+    upload_session,
+    download_semaphore,
+    upload_semaphore
+):
+    file_info = None
 
-def _install_signals():
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        try:
-            LOOP.add_signal_handler(sig, _on_signal, sig.name)
-        except (NotImplementedError, RuntimeError):
-            # Windows: add_signal_handler is not available.
-            signal.signal(sig, lambda s, f: _on_signal(signal.Signals(s).name))
-
-
-async def startup():
-    # Step 2: remove leftovers from an earlier crash.
-    toolkits.ensure_temp_dir()
-    removed = toolkits.clean_temp_dir()
-    log.info("Temp folder cleaned, %s old items removed", removed)
-
-    if core_client.tgcrypto_ok():
-        log.info("TgCrypto found")
-    else:
-        log.warning("TgCrypto is not installed. Uploads and downloads will be slow.")
-
-    # Step 3: database.
-    await dbmain.connect()
-    _started["db"] = True
-    log.info("Database connected")
-
-    # Step 4: bot client. Plugins load from the plugins folder on start.
-    uploader.register(core_client.bot)
-    callback.register(core_client.bot)
-    await core_client.bot.start()
-    _started["bot"] = True
-    me = await core_client.bot.get_me()
-    log.info("Bot started as @%s", me.username)
-
-    # Step 5: commands.
     try:
-        await core_client.bot.set_bot_commands(COMMANDS)
-        log.info("Commands registered")
-    except Exception as exc:
-        log.warning("Could not register commands: %s", type(exc).__name__)
+        print(
+            f"\nProcessing link {index}...",
+            flush=True
+        )
 
-    # Step 6: optional user client.
-    if await dbmain.get_bot_setting("string_session"):
-        if await core_client.start_user():
-            mode = "Premium" if core_client.state.get("premium") else "not Premium"
-            log.info("User client started (%s)", mode)
+        if not validate_url(url):
+            raise ValueError(
+                "Invalid HTTP or HTTPS URL."
+            )
+
+        # Download stage
+
+        async with download_semaphore:
+            file_info = await download_file(
+                download_session,
+                url
+            )
+
+        # Upload stage
+
+        async with upload_semaphore:
+            result = await upload_file(
+                upload_session,
+                file_info
+            )
+
+        result["index"] = index
+
+        if result["status"] == "uploaded":
+            print(
+                f"Link {index}: Upload successful.",
+                flush=True
+            )
+
+            if result.get("share_url"):
+                print(
+                    f"Share URL: "
+                    f"{result['share_url']}",
+                    flush=True
+                )
+
         else:
-            log.warning("User client could not start, normal mode is used")
+            print(
+                f"Link {index}: Saved locally.\n"
+                f"Location: {result['filepath']}",
+                flush=True
+            )
+
+        return result
+
+    except Exception as error:
+        print(
+            f"Link {index}: {error}",
+            flush=True
+        )
+
+        return {
+            "index": index,
+            "status": "failed",
+            "error": str(error),
+            "filepath": (
+                str(file_info["filepath"])
+                if file_info
+                else None
+            ),
+            "size": (
+                file_info["size"]
+                if file_info
+                else 0
+            )
+        }
+
+
+# ==========================================
+# PROCESS MULTIPLE LINKS
+# ==========================================
+
+async def process_links(urls):
+    download_semaphore = asyncio.Semaphore(
+        MAX_CONCURRENT_DOWNLOADS
+    )
+
+    upload_semaphore = asyncio.Semaphore(
+        MAX_CONCURRENT_UPLOADS
+    )
+
+    timeout = aiohttp.ClientTimeout(
+        total=None,
+        connect=CONNECT_TIMEOUT,
+        sock_connect=CONNECT_TIMEOUT,
+        sock_read=READ_TIMEOUT
+    )
+
+    download_connector = aiohttp.TCPConnector(
+        limit=MAX_CONCURRENT_DOWNLOADS,
+        limit_per_host=MAX_CONCURRENT_DOWNLOADS,
+        ttl_dns_cache=300
+    )
+
+    upload_connector = aiohttp.TCPConnector(
+        limit=MAX_CONCURRENT_UPLOADS,
+        limit_per_host=MAX_CONCURRENT_UPLOADS,
+        ttl_dns_cache=300
+    )
+
+    async with aiohttp.ClientSession(
+        connector=download_connector,
+        timeout=timeout,
+        headers=DOWNLOAD_HEADERS,
+        auto_decompress=False,
+        cookie_jar=aiohttp.DummyCookieJar()
+    ) as download_session:
+
+        async with aiohttp.ClientSession(
+            connector=upload_connector,
+            timeout=timeout,
+            cookie_jar=aiohttp.DummyCookieJar()
+        ) as upload_session:
+
+            results = []
+
+            # Limit queued transfers to avoid
+            # accumulating too many local files.
+
+            batch_size = (
+                MAX_CONCURRENT_DOWNLOADS
+                + MAX_CONCURRENT_UPLOADS
+            )
+
+            for start in range(
+                0,
+                len(urls),
+                batch_size
+            ):
+                batch = urls[
+                    start:start + batch_size
+                ]
+
+                tasks = [
+                    process_link(
+                        start + offset + 1,
+                        url,
+                        download_session,
+                        upload_session,
+                        download_semaphore,
+                        upload_semaphore
+                    )
+                    for offset, url in enumerate(batch)
+                ]
+
+                batch_results = await asyncio.gather(
+                    *tasks
+                )
+
+                results.extend(batch_results)
+
+            return results
+
+
+# ==========================================
+# TRANSFER SUMMARY
+# ==========================================
+
+def show_summary(results, elapsed):
+    uploaded = 0
+    saved = 0
+    failed = 0
+
+    total_size = 0
+
+    successful_uploads = []
+    local_files = []
+    errors = []
+
+    for result in results:
+        status = result["status"]
+
+        total_size += result.get(
+            "size",
+            0
+        )
+
+        if status == "uploaded":
+            uploaded += 1
+
+            successful_uploads.append(
+                result
+            )
+
+        elif status == "saved_locally":
+            saved += 1
+
+            local_files.append(
+                result
+            )
+
+        else:
+            failed += 1
+
+            errors.append(result)
+
+    print("\n" + "=" * 50)
+
+    print("TRANSFER SUMMARY")
+
+    print("=" * 50)
+
+    print(f"Total links: {len(results)}")
+    print(f"Uploaded: {uploaded}")
+    print(f"Saved locally: {saved}")
+    print(f"Failed: {failed}")
+
+    print(
+        f"Total downloaded: "
+        f"{format_size(total_size)}"
+    )
+
+    print(
+        f"Time taken: "
+        f"{format_time(elapsed)}"
+    )
+
+    if successful_uploads:
+        print("\nUPLOADED FILES")
+
+        for result in successful_uploads:
+            print(
+                f"\nLink {result['index']}: "
+                f"{result['filename']}"
+            )
+
+            if result.get("share_url"):
+                print(
+                    result["share_url"]
+                )
+
+    if local_files:
+        print("\nLOCAL FILES")
+
+        for result in local_files:
+            print(
+                f"\nLink {result['index']}: "
+                f"{result['filepath']}"
+            )
+
+    if errors:
+        print("\nFAILED TRANSFERS")
+
+        for result in errors:
+            print(
+                f"\nLink {result['index']}: "
+                f"{result['error']}"
+            )
+
+            if result.get("filepath"):
+                print(
+                    "Downloaded file retained: "
+                    f"{result['filepath']}"
+                )
+
+    if not UPLOAD_ENABLED:
+        print(
+            "\nUpload endpoint not configured."
+        )
+
+        print(
+            "Files have been saved locally."
+        )
+
+    print("\n" + "=" * 50)
+
+
+# ==========================================
+# GET INPUT LINKS
+# ==========================================
+
+def get_links():
+    # Command line arguments
+
+    if len(sys.argv) > 1:
+        urls = [
+            value.strip()
+            for value in sys.argv[1:]
+            if value.strip()
+        ]
+
     else:
-        log.info("No string session saved, normal mode is used")
+        print(
+            "\nEnter direct download URLs."
+        )
 
-    limit, premium = await core_client.get_limit()
-    log.info("Upload limit: %s (%s mode)", toolkits.human_size(limit),
-             "Premium" if premium else "normal")
+        print(
+            "One URL per line."
+        )
 
-    if not toolkits.has_ffmpeg():
-        log.info("ffmpeg not found, HD and 4K previews are off")
+        print(
+            "Press Enter on an empty line to start.\n"
+        )
 
-    # Step 7: health server.
-    await toolkits.start_web(config.PORT)
-    _started["web"] = True
+        urls = []
 
-    log.info("Bot is running")
+        while True:
+            try:
+                value = input().strip()
+
+            except EOFError:
+                break
+
+            if not value:
+                break
+
+            urls.append(value)
+
+    # Remove duplicate URLs while preserving order
+
+    return list(
+        dict.fromkeys(urls)
+    )
 
 
-async def shutdown():
-    log.info("Stopping")
-
-    for job in list(uploader.JOBS.values()):
-        job["cancel"].set()
-    await asyncio.sleep(1)
-
-    if _started["web"]:
-        await toolkits.stop_web()
-
-    try:
-        await core_client.stop_user()
-    except Exception as exc:
-        log.warning("User client stop error: %s", type(exc).__name__)
-
-    if _started["bot"]:
-        try:
-            await core_client.bot.stop()
-        except Exception as exc:
-            log.warning("Bot stop error: %s", type(exc).__name__)
-
-    if _started["db"]:
-        dbmain.close()
-
-    toolkits.clean_temp_dir()
-    log.info("Stopped cleanly")
-
+# ==========================================
+# MAIN APPLICATION
+# ==========================================
 
 async def main():
-    _install_signals()
-    try:
-        await startup()
-        # Step 8: idle.
-        await STOP.wait()
-    except Exception as exc:
-        log.error("Startup failed: %s", type(exc).__name__)
-        raise
-    finally:
-        await shutdown()
+    print(
+        f"\nStarting {APP_NAME}\n"
+    )
 
+    show_config()
+
+    urls = get_links()
+
+    if not urls:
+        print(
+            "No download links provided."
+        )
+
+        return 1
+
+    print(
+        f"\nTotal unique links: {len(urls)}"
+    )
+
+    started = time.monotonic()
+
+    results = await process_links(urls)
+
+    elapsed = time.monotonic() - started
+
+    show_summary(
+        results,
+        elapsed
+    )
+
+    if any(
+        result["status"] == "failed"
+        for result in results
+    ):
+        return 1
+
+    return 0
+
+
+# ==========================================
+# START APPLICATION
+# ==========================================
 
 if __name__ == "__main__":
-    exit_code = 0
     try:
-        LOOP.run_until_complete(main())
+        exit_code = asyncio.run(main())
+
+        sys.exit(exit_code)
+
     except KeyboardInterrupt:
-        LOOP.run_until_complete(shutdown())
-    except Exception:
-        exit_code = 1
-    finally:
-        pending = [t for t in asyncio.all_tasks(LOOP) if not t.done()]
-        for task in pending:
-            task.cancel()
-        if pending:
-            LOOP.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
-        LOOP.close()
-    sys.exit(exit_code)
+        print(
+            "\nApplication stopped by user."
+        )
+
+        sys.exit(130)
+
+    except Exception as error:
+        print(
+            f"\nApplication error: {error}"
+        )
+
+        sys.exit(1)
