@@ -525,35 +525,139 @@ def _file_candidates(
     share_url=None,
     base_url=None,
 ):
+    """
+    V13.1 file candidate extraction.
+
+    Supports additional explicit download URL fields
+    and nested file download dictionaries.
+
+    All candidate URLs must pass existing validation.
+    """
+
     seen = set()
 
+    additional_keys = (
+        "downloadUri",
+        "download_uri",
+        "downloadHref",
+        "download_href",
+        "downloadURL",
+        "directDownloadURL",
+        "directDownloadLink",
+        "direct_download_link",
+        "fileDownloadUrl",
+        "fileDownloadURL",
+        "file_download_url",
+        "fileDownloadLink",
+        "file_download_link",
+        "fileURL",
+        "fileUri",
+        "file_uri",
+        "signedUrl",
+        "signedURL",
+        "signed_url",
+        "presignedUrl",
+        "presignedURL",
+        "presigned_url",
+    )
+
+    supported_keys = tuple(
+        dict.fromkeys(
+            DIRECT_URL_KEYS + additional_keys
+        )
+    )
+
+    nested_keys = (
+        "download",
+        "downloadInfo",
+        "download_info",
+        "downloadDetails",
+        "download_details",
+        "fileDownload",
+        "file_download",
+        "downloadData",
+        "download_data",
+    )
+
     for info in _file_nodes(payload):
+
+        if not isinstance(info, dict):
+            continue
+
         if (
             info.get("success") is False
             or info.get("status") is False
         ):
             continue
 
-        for key in DIRECT_URL_KEYS:
-            value = _normalize_url(
-                info.get(key),
-                base_url or share_url,
+        sources = [
+            (info, "file"),
+        ]
+
+        for nested_key in nested_keys:
+            nested = info.get(nested_key)
+
+            if isinstance(nested, str):
+                nested = _decode_json(nested)
+
+            if not isinstance(nested, dict):
+                continue
+
+            if (
+                nested.get("success") is False
+                or nested.get("status") is False
+            ):
+                continue
+
+            sources.append(
+                (nested, nested_key)
             )
 
-            if not value or value in seen:
-                continue
+        for source, source_name in sources:
 
-            if not _valid_file_url(value, share_url):
-                continue
+            for priority, key in enumerate(
+                supported_keys
+            ):
+                raw_value = source.get(key)
 
-            seen.add(value)
+                if not isinstance(raw_value, str):
+                    continue
 
-            yield {
-                "url": value,
-                "info": info,
-                "field": key,
-                "priority": DIRECT_URL_KEYS.index(key),
-            }
+                value = _normalize_url(
+                    raw_value,
+                    base_url or share_url,
+                )
+
+                if not value:
+                    continue
+
+                if value in seen:
+                    continue
+
+                if not _valid_file_url(
+                    value,
+                    share_url,
+                ):
+                    continue
+
+                seen.add(value)
+
+                normalized_info = dict(info)
+                normalized_info[key] = value
+
+                log.info(
+                    "V13.1 VALID FILE FIELD | "
+                    "container=%s field=%s",
+                    source_name,
+                    key,
+                )
+
+                yield {
+                    "url": value,
+                    "info": normalized_info,
+                    "field": key,
+                    "priority": priority,
+                }
 
 
 def _find_url(payload):
@@ -1125,10 +1229,110 @@ class DiskwalaResolver:
 
                     nodes = list(_file_nodes(payload))
 
+                    # =========================================
+                    # V13.1 SAFE METADATA DIAGNOSTICS
+                    # =========================================
+
+                    diagnostic_url_keys = tuple(
+                        dict.fromkeys(
+                            DIRECT_URL_KEYS + (
+                                "downloadUri",
+                                "download_uri",
+                                "downloadHref",
+                                "download_href",
+                                "directDownloadURL",
+                                "directDownloadLink",
+                                "direct_download_link",
+                                "fileDownloadUrl",
+                                "fileDownloadURL",
+                                "file_download_url",
+                                "fileDownloadLink",
+                                "file_download_link",
+                                "fileUri",
+                                "file_uri",
+                                "signedUrl",
+                                "signedURL",
+                                "signed_url",
+                                "presignedUrl",
+                                "presignedURL",
+                                "presigned_url",
+                            )
+                        )
+                    )
+
+                    def safe_field_names(data):
+                        if not isinstance(data, dict):
+                            return []
+
+                        return sorted(
+                            key
+                            for key in data.keys()
+                            if isinstance(key, str)
+                            and re.fullmatch(
+                                r"[A-Za-z_][A-Za-z0-9_]{0,39}",
+                                key,
+                            )
+                        )[:60]
+
+                    if is_metadata:
+
+                        if isinstance(payload, dict):
+                            log.info(
+                                "V13.1 METADATA ROOT KEYS | %s",
+                                ", ".join(
+                                    safe_field_names(payload)
+                                ) or "none",
+                            )
+
+                        for index, node in enumerate(
+                            nodes[:5],
+                            start=1,
+                        ):
+                            if not isinstance(node, dict):
+                                continue
+
+                            fields = safe_field_names(node)
+
+                            log.info(
+                                "V13.1 FILE KEYS | node=%d keys=%s",
+                                index,
+                                ", ".join(fields) or "none",
+                            )
+
+                            field_types = []
+
+                            for key in fields:
+                                value = node.get(key)
+
+                                field_types.append(
+                                    f"{key}:{type(value).__name__}"
+                                )
+
+                            log.info(
+                                "V13.1 FIELD TYPES | node=%d %s",
+                                index,
+                                ", ".join(field_types),
+                            )
+
+                            for key in fields:
+                                value = node.get(key)
+
+                                if not isinstance(value, dict):
+                                    continue
+
+                                log.info(
+                                    "V13.1 NESTED KEYS | "
+                                    "parent=%s keys=%s",
+                                    key,
+                                    ", ".join(
+                                        safe_field_names(value)
+                                    ) or "none",
+                                )
+
                     recognized_fields = sorted({
                         key
                         for node in nodes
-                        for key in DIRECT_URL_KEYS
+                        for key in diagnostic_url_keys
                         if key in node
                     })
 
@@ -1139,6 +1343,15 @@ class DiskwalaResolver:
                             url,
                         )
                     )
+
+                    if is_metadata:
+                        log.info(
+                            "V13.1 EXTRACTION RESULT | "
+                            "nodes=%d fields=%d candidates=%d",
+                            len(nodes),
+                            len(recognized_fields),
+                            len(found),
+                        )
 
                     if is_metadata:
                         stats["file_nodes"] += len(nodes)
@@ -1587,15 +1800,35 @@ class DiskwalaResolver:
                 ) from exc
 
             finally:
-                page.remove_listener(
-                    "response",
-                    on_response,
-                )
+                # =============================================
+                # V13.1 SAFE BROWSER CLEANUP
+                # =============================================
 
+                log.info("V13.1 BROWSER CLEANUP START")
+
+                try:
+                    page.remove_listener(
+                        "response",
+                        on_response,
+                    )
+
+                except KeyError:
+                    # Listener was already removed during
+                    # normal response processing.
+                    pass
+
+                except PlaywrightError as exc:
+                    log.warning(
+                        "V13.1 LISTENER CLEANUP | error=%s",
+                        type(exc).__name__,
+                    )
+
+                # Cancel unfinished response processing.
                 remaining = tuple(pending)
 
                 for task in remaining:
-                    task.cancel()
+                    if not task.done():
+                        task.cancel()
 
                 if remaining:
                     await asyncio.gather(
@@ -1603,10 +1836,29 @@ class DiskwalaResolver:
                         return_exceptions=True,
                     )
 
+                pending.clear()
+
+                # Close browser context.
                 try:
                     await context.close()
-                finally:
+
+                except PlaywrightError as exc:
+                    log.warning(
+                        "V13.1 CONTEXT CLEANUP | error=%s",
+                        type(exc).__name__,
+                    )
+
+                # Close Chromium.
+                try:
                     await browser.close()
+
+                except PlaywrightError as exc:
+                    log.warning(
+                        "V13.1 BROWSER CLEANUP | error=%s",
+                        type(exc).__name__,
+                    )
+
+                log.info("V13.1 BROWSER CLEANUP COMPLETE")
 
     async def resolve(self, share_url):
         if not self.validate_share_url(share_url):
