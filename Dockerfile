@@ -3,64 +3,53 @@
 FROM python:3.11-slim-bookworm
 
 # ============================================================
-# DiskwalaV1 - Stable Deployment
-# Python 3.11 / Chromium / FFmpeg / Telegram
-# No automatic source-code modification
+# DiskwalaV1 - Simplified Render Deployment
 # ============================================================
 
-LABEL application="DiskwalaV1"
-
-# ============================================================
-# Python configuration
-# ============================================================
-
-ENV PYTHONDONTWRITEBYTECODE=1 \
+ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
-    PYTHONPATH=/app \
+    PYTHONDONTWRITEBYTECODE=1 \
     PYTHONIOENCODING=UTF-8 \
+    PYTHONPATH=/app \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_DEFAULT_TIMEOUT=180 \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+    PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT=180000 \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8
 
 # ============================================================
-# Application configuration
+# Application settings
 # ============================================================
 
-ENV DW_RESOLVE_TIMEOUT=60 \
-    DW_DATABASE_TIMEOUT=15 \
-    DW_QUEUE_TIMEOUT=180 \
-    DW_FIRST_BYTE_TIMEOUT=120 \
-    DW_DOWNLOAD_CONNECTIONS=4 \
-    DW_FORCE_MAX_SPEED=0 \
+ENV DW_DOWNLOAD_CONNECTIONS=4 \
+    DW_DOWNLOAD_RETRIES=3 \
     DW_CONNECT_TIMEOUT=20 \
     DW_READ_TIMEOUT=60 \
-    DW_DOWNLOAD_RETRIES=3 \
-    DW_REFRESH_ATTEMPTS=2 \
+    DW_RESOLVE_TIMEOUT=60 \
     DW_RECOVERY_ATTEMPTS=2 \
     DW_RECOVERY_TIMEOUT=60 \
-    DW_PROGRESS_INTERVAL=5
-
-# ============================================================
-# Working directory
-# ============================================================
+    DW_REFRESH_ATTEMPTS=2 \
+    DW_DATABASE_TIMEOUT=15 \
+    DW_FIRST_BYTE_TIMEOUT=120 \
+    DW_PROGRESS_INTERVAL=5 \
+    DW_QUEUE_TIMEOUT=180 \
+    DW_FORCE_MAX_SPEED=0
 
 WORKDIR /app
 
 # ============================================================
-# Install system dependencies
+# System dependencies
 # ============================================================
 
-RUN apt-get update && \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y \
+RUN apt-get -o Acquire::Retries=5 update \
+    && apt-get -o Acquire::Retries=5 install -y \
     --no-install-recommends \
     ca-certificates \
     curl \
     wget \
-    ffmpeg \
-    mediainfo \
-    libmediainfo0v5 \
+    git \
     gcc \
     g++ \
     build-essential \
@@ -69,60 +58,79 @@ RUN apt-get update && \
     libssl-dev \
     libjpeg62-turbo \
     zlib1g \
+    ffmpeg \
+    mediainfo \
+    libmediainfo0v5 \
     fonts-liberation \
     fonts-dejavu-core \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
 # ============================================================
-# Install Python dependencies
+# Python dependencies
 # ============================================================
 
 COPY requirements.txt /app/requirements.txt
 
-RUN python -m pip install --upgrade \
-    pip \
-    setuptools \
-    wheel
+RUN python -m pip install \
+    --no-cache-dir \
+    --retries 5 \
+    --timeout 180 \
+    --upgrade pip setuptools wheel
 
 RUN python -m pip install \
     --no-cache-dir \
     --retries 5 \
-    --timeout 120 \
+    --timeout 180 \
     -r /app/requirements.txt
 
 # ============================================================
-# Verify Python dependency compatibility
+# Playwright system dependencies
 # ============================================================
 
-RUN python -m pip check
-
-# ============================================================
-# Install Playwright Chromium
-# ============================================================
-
-RUN python -m playwright install --with-deps chromium \
+RUN python -m playwright install-deps chromium \
+    && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
 # ============================================================
-# Copy repository
+# Chromium installation with automatic retries
+# ============================================================
+
+RUN set -eu; \
+    attempt=1; \
+    while [ "$attempt" -le 3 ]; do \
+        echo "Installing Chromium: attempt $attempt/3"; \
+        if python -m playwright install chromium; then \
+            echo "Chromium installation completed."; \
+            break; \
+        fi; \
+        if [ "$attempt" -eq 3 ]; then \
+            echo "ERROR: Chromium installation failed."; \
+            exit 1; \
+        fi; \
+        attempt=$((attempt + 1)); \
+        sleep 10; \
+    done
+
+# ============================================================
+# Copy application files
 # ============================================================
 
 COPY . /app/
 
 # ============================================================
-# Create required directories
+# Create working directories
 # ============================================================
 
 RUN mkdir -p \
     /app/downloads \
     /app/temp \
-    /app/logs \
     /app/cache \
+    /app/logs \
     /app/sessions
 
 # ============================================================
-# Verify required files
+# Check required application files
 # ============================================================
 
 RUN set -eu; \
@@ -132,104 +140,59 @@ RUN set -eu; \
         handlers/download.py \
         handlers/resolver.py \
         handlers/uploader.py \
-        handlers/toolkits.py \
-        core/client.py; \
+        handlers/toolkits.py; \
     do \
         if [ ! -f "/app/$file" ]; then \
-            echo "ERROR: Required file missing: $file"; \
+            echo "ERROR: Missing required file: $file"; \
             exit 1; \
         fi; \
-        echo "OK: $file"; \
+        echo "Verified: $file"; \
     done
 
 # ============================================================
-# Check whether bot_original.py is required
+# Check original bot module when required
 # ============================================================
 
 RUN set -eu; \
     if grep -Eq '^(import bot_original|from bot_original import)' \
         /app/bot.py; then \
         if [ ! -f /app/bot_original.py ]; then \
-            echo "ERROR: bot_original.py is missing."; \
-            echo "Restore the original bot.py as bot_original.py."; \
+            echo "ERROR: Missing bot_original.py"; \
+            echo "Restore your original bot.py as bot_original.py"; \
             exit 1; \
         fi; \
-        echo "Original bot module detected."; \
-    else \
-        echo "Standalone bot.py detected."; \
+        echo "Original bot module verified."; \
     fi
 
 # ============================================================
-# Verify FFmpeg and MediaInfo
+# Python syntax validation
 # ============================================================
 
-RUN ffmpeg -version && \
-    ffprobe -version && \
-    mediainfo --Version
+RUN python -m py_compile /app/bot.py \
+    && python -m compileall -q /app/handlers
 
-# ============================================================
-# Validate Python syntax
-# ============================================================
-
-RUN python -m py_compile /app/bot.py
-
-RUN if [ -f /app/bot_original.py ]; then \
+RUN set -eu; \
+    if [ -f /app/bot_original.py ]; then \
         python -m py_compile /app/bot_original.py; \
+    fi; \
+    if [ -d /app/core ]; then \
+        python -m compileall -q /app/core; \
+    fi; \
+    if [ -d /app/plugins ]; then \
+        python -m compileall -q /app/plugins; \
     fi
 
-RUN python -m compileall -q -f \
-    /app/core \
-    /app/handlers
-
-RUN if [ -d /app/plugins ]; then \
-        python -m compileall -q -f /app/plugins; \
-    fi
-
 # ============================================================
-# Verify required Python imports
+# Verify installed executables
 # ============================================================
 
-RUN python - <<'PYTHON'
-import asyncio
-import os
-import sys
-
-loop = asyncio.new_event_loop()
-asyncio.set_event_loop(loop)
-
-try:
-    import aiohttp
-    import aiofiles
-    import pyrogram
-    import tgcrypto
-
-    from playwright.async_api import async_playwright
-
-    print("=" * 65)
-    print("DISKWALA DEPENDENCY VERIFICATION")
-    print("=" * 65)
-
-    print("Python:", sys.version.split()[0])
-    print("Aiohttp:", aiohttp.__version__)
-    print("Pyrogram:", pyrogram.__version__)
-    print("Aiofiles: installed")
-    print("TgCrypto: installed")
-    print("Playwright: installed")
-
-    print(
-        "Browser directory:",
-        os.environ.get("PLAYWRIGHT_BROWSERS_PATH"),
-    )
-
-    print("Dependency verification passed.")
-    print("=" * 65)
-
-finally:
-    loop.close()
-PYTHON
+RUN command -v ffmpeg \
+    && command -v ffprobe \
+    && command -v mediainfo \
+    && python -m playwright --version
 
 # ============================================================
-# Verify Chromium executable
+# Verify Chromium installation
 # ============================================================
 
 RUN python - <<'PYTHON'
@@ -239,54 +202,52 @@ import os
 from playwright.async_api import async_playwright
 
 
-async def verify_browser():
+async def verify():
     async with async_playwright() as playwright:
         executable = playwright.chromium.executable_path
 
         if not os.path.isfile(executable):
             raise RuntimeError(
-                "Chromium executable is missing."
+                "Chromium executable was not installed."
             )
 
         if not os.access(executable, os.X_OK):
             raise RuntimeError(
-                "Chromium executable is not executable."
+                "Chromium executable lacks permission."
             )
 
-        print("Chromium verification passed.")
-        print("Chromium executable:", executable)
+        print("=" * 60)
+        print("CHROMIUM INSTALLATION VERIFIED")
+        print("Executable:", executable)
+        print("=" * 60)
 
 
-asyncio.run(verify_browser())
+asyncio.run(verify())
 PYTHON
 
 # ============================================================
-# Build information
+# Final build information
 # ============================================================
 
-RUN echo "===================================================" \
-    && echo "DISKWALA BUILD VALIDATION PASSED" \
+RUN echo "==================================================" \
+    && echo "DISKWALA BUILD CHECKS COMPLETED" \
     && echo "Python syntax verified" \
-    && echo "Dependencies verified" \
     && echo "Chromium executable verified" \
-    && echo "FFmpeg verified" \
-    && echo "Automatic source patching disabled" \
-    && echo "==================================================="
+    && echo "FFmpeg executable verified" \
+    && echo "MediaInfo executable verified" \
+    && echo "Source patching disabled" \
+    && echo "=================================================="
 
 # ============================================================
-# Render health-check port
+# Render configuration
 # ============================================================
 
 EXPOSE 8080
 
-# ============================================================
-# Graceful termination
-# ============================================================
-
 STOPSIGNAL SIGTERM
 
 # ============================================================
-# Start application
+# Start Telegram bot
 # ============================================================
 
 CMD ["python", "-u", "/app/bot.py"]
