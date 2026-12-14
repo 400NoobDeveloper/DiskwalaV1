@@ -1,18 +1,24 @@
+# DISKWALA_HTTP_RECOVERY_V3
+
 """
-DiskwalaV1 - Download Engine
+DiskwalaV1 - Download Engine V6.1
 
 Features:
-- Automatic HTTP 400 Range fallback
-- Automatic HTTP 416 fallback
-- Expired Diskwala URL refresh support
+- HTTP 204 and 205 empty-response recovery
+- HTTP 400 and 404 URL recovery
+- HTTP 401, 403 and 410 expiration handling
+- HTTP 416 Range recovery
+- HTTP 429 rate-limit handling
+- HTTP 520-524 retry support
 - Parallel downloading
-- Single connection fallback
+- Single-connection fallback
 - Interrupted download recovery
 - Progress reporting
-- Disk space protection
-- Public address validation
-- Redirect validation
+- Disk-space protection
+- Public network address validation
+- Safe redirect handling
 - Bounded retry handling
+- Empty file protection
 """
 
 import asyncio
@@ -24,8 +30,11 @@ import mimetypes
 import os
 import re
 import socket
+import time
 
+from contextlib import asynccontextmanager
 from email.message import Message
+from email.utils import parsedate_to_datetime
 from urllib.parse import unquote, urljoin, urlsplit
 
 import aiofiles
@@ -44,6 +53,8 @@ log = logging.getLogger("download")
 # ============================================================
 # Configuration
 # ============================================================
+
+VERSION = "6.1"
 
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) "
@@ -88,6 +99,11 @@ RETRY_STATUSES = {
     502,
     503,
     504,
+    520,
+    521,
+    522,
+    523,
+    524,
 }
 
 LIMIT_STATUSES = {
@@ -108,6 +124,10 @@ SENSITIVE_HEADERS = {
     "proxy-authorization",
     "cookie",
     "x-api-key",
+    "x-auth-token",
+    "x-access-token",
+    "referer",
+    "origin",
 }
 
 HTML_TYPES = {
@@ -121,23 +141,23 @@ HTML_TYPES = {
 # ============================================================
 
 class DownloadError(Exception):
-    """A download failure that can be shown to the user."""
+    """Download error that can be displayed to the user."""
 
 
 class LinkExpired(DownloadError):
-    """A fresh download URL may be required."""
+    """The download URL may require refreshing."""
 
 
 class NotAFile(DownloadError):
-    """The URL returned a web page instead of a file."""
+    """The server returned a web page instead of a file."""
 
 
 class _NoRange(Exception):
-    """The server rejected or ignored a byte range."""
+    """The server rejected a Range request."""
 
 
 class _BadRequest(DownloadError):
-    """A normal request was rejected with HTTP 400."""
+    """A normal GET returned HTTP 400."""
 
 
 class _Blocked(Exception):
@@ -156,7 +176,41 @@ class _Retry(Exception):
 
 
 # ============================================================
-# Public IP validation
+# General helpers
+# ============================================================
+
+def _safe_int(value, default=0):
+    try:
+        return max(0, int(value or 0))
+
+    except (ValueError, TypeError, OverflowError):
+        return default
+
+
+def _safe_host(url):
+    try:
+        return urlsplit(str(url)).hostname or "unknown"
+
+    except (ValueError, TypeError):
+        return "unknown"
+
+
+def _is_diskwala(item):
+    if not isinstance(item, dict):
+        return False
+
+    reference = item.get("ref") or {}
+
+    return (
+        str(item.get("source") or "").lower()
+        == "diskwala"
+        and isinstance(reference, dict)
+        and bool(reference.get("share"))
+    )
+
+
+# ============================================================
+# Public IP address validation
 # ============================================================
 
 def _ip_is_public(host):
@@ -227,20 +281,35 @@ class _PublicResolver(aiohttp.abc.AbstractResolver):
 
 def _check_url(url):
     try:
-        raw = str(url)
+        if not isinstance(url, str):
+            raise DownloadError(
+                "The download URL is missing."
+            )
 
-        if not raw:
-            raise DownloadError("The download URL is empty.")
+        if not url or url != url.strip():
+            raise DownloadError(
+                "Invalid download URL."
+            )
 
-        if any(ord(char) < 32 for char in raw):
-            raise DownloadError("Invalid characters in URL.")
+        if any(
+            ord(char) < 32 or ord(char) == 127
+            for char in url
+        ):
+            raise DownloadError(
+                "Invalid characters in the download URL."
+            )
 
-        if "\\" in raw:
-            raise DownloadError("Invalid download URL.")
+        if "\\" in url:
+            raise DownloadError(
+                "Invalid download URL."
+            )
 
-        parsed = urlsplit(raw)
+        parsed = urlsplit(url)
 
-        if parsed.scheme.lower() not in {"http", "https"}:
+        if parsed.scheme.lower() not in {
+            "http",
+            "https",
+        }:
             raise DownloadError(
                 "Only HTTP and HTTPS links are supported."
             )
@@ -248,7 +317,9 @@ def _check_url(url):
         host = parsed.hostname
 
         if not host:
-            raise DownloadError("Missing download server.")
+            raise DownloadError(
+                "The download server is missing."
+            )
 
         if (
             parsed.username is not None
@@ -258,37 +329,58 @@ def _check_url(url):
                 "URLs containing login details are not allowed."
             )
 
-        # Trigger validation of malformed port numbers.
         port = parsed.port
 
         if port is not None and not 1 <= port <= 65535:
-            raise DownloadError("Invalid server port.")
+            raise DownloadError(
+                "Invalid download server port."
+            )
 
         normalized = host.lower().rstrip(".")
 
-        if normalized in {"localhost", "localhost.localdomain"}:
-            raise DownloadError("Local addresses are blocked.")
-
-        if normalized.endswith(".localhost"):
-            raise DownloadError("Local addresses are blocked.")
+        if (
+            normalized == "localhost"
+            or normalized == "localhost.localdomain"
+            or normalized.endswith(".localhost")
+        ):
+            raise DownloadError(
+                "Local network addresses are blocked."
+            )
 
         if "%" in host:
-            raise DownloadError("Invalid server address.")
+            raise DownloadError(
+                "Invalid download server address."
+            )
+
+        if any(char.isspace() for char in host):
+            raise DownloadError(
+                "Invalid download server address."
+            )
 
         try:
-            ipaddress.ip_address(host)
+            ipaddress.ip_address(normalized)
 
         except ValueError:
-            # A hostname will be checked by _PublicResolver.
-            return
+            # Reject alternative numeric IP notations.
+            try:
+                socket.inet_aton(normalized)
 
-        if not _ip_is_public(host):
+            except (OSError, ValueError, UnicodeError):
+                return
+
             raise DownloadError(
-                "Private network addresses are not allowed."
+                "Nonstandard numeric addresses are blocked."
+            )
+
+        if not _ip_is_public(normalized):
+            raise DownloadError(
+                "Private network addresses are blocked."
             )
 
     except ValueError as exc:
-        raise DownloadError("Invalid download URL.") from exc
+        raise DownloadError(
+            "Invalid download URL."
+        ) from exc
 
 
 def _origin(url):
@@ -297,7 +389,11 @@ def _origin(url):
     port = parsed.port
 
     if port is None:
-        port = 443 if parsed.scheme == "https" else 80
+        port = (
+            443
+            if parsed.scheme == "https"
+            else 80
+        )
 
     return (
         parsed.scheme.lower(),
@@ -306,14 +402,16 @@ def _origin(url):
     )
 
 
+# ============================================================
+# Header handling
+# ============================================================
+
 def _strip_sensitive(headers):
-    cleaned = {}
-
-    for key, value in (headers or {}).items():
-        if key.lower() not in SENSITIVE_HEADERS:
-            cleaned[key] = value
-
-    return cleaned
+    return {
+        key: value
+        for key, value in (headers or {}).items()
+        if key.lower() not in SENSITIVE_HEADERS
+    }
 
 
 def _clean_headers(headers=None):
@@ -328,9 +426,14 @@ def _clean_headers(headers=None):
         "connection",
         "accept-encoding",
         "proxy-authorization",
+        "proxy-connection",
+        "upgrade",
+        "te",
+        "trailer",
     }
 
     for key, value in (headers or {}).items():
+
         if value is None:
             continue
 
@@ -343,10 +446,16 @@ def _clean_headers(headers=None):
         if key.lower() in blocked:
             continue
 
-        if "\r" in value or "\n" in value:
+        if not re.fullmatch(
+            r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+",
+            key,
+        ):
             continue
 
-        if "\r" in key or "\n" in key:
+        if any(
+            ord(char) < 32 or ord(char) == 127
+            for char in value
+        ):
             continue
 
         result[key] = value
@@ -393,84 +502,95 @@ def _session(limit=16):
 
 
 # ============================================================
-# Safe HTTP request with redirects
+# Safe HTTP requests and redirects
 # ============================================================
 
-class _Open:
+@asynccontextmanager
+async def _Open(
+    session,
+    method,
+    url,
+    headers=None,
+    max_redirects=MAX_REDIRECTS,
+):
+    current = str(url)
+    request_headers = dict(headers or {})
 
-    def __init__(
-        self,
-        session,
-        method,
-        url,
-        headers=None,
-        max_redirects=MAX_REDIRECTS,
-    ):
-        self.session = session
-        self.method = method
-        self.url = str(url)
-        self.headers = dict(headers or {})
-        self.max_redirects = max_redirects
-        self.response = None
+    for attempt in range(max_redirects + 1):
 
-    async def __aenter__(self):
-        current = self.url
-        request_headers = self.headers.copy()
+        _check_url(current)
 
-        for attempt in range(self.max_redirects + 1):
-            _check_url(current)
+        response = await session.request(
+            method=method,
+            url=current,
+            headers=request_headers,
+            allow_redirects=False,
+        )
 
-            response = await self.session.request(
-                method=self.method,
-                url=current,
-                headers=request_headers,
-                allow_redirects=False,
+        try:
+            location = response.headers.get(
+                "Location"
             )
-
-            location = response.headers.get("Location")
 
             if (
                 response.status not in REDIRECT_STATUSES
                 or not location
             ):
-                self.response = response
-                return response
+                yield response
+                return
+
+            if attempt >= max_redirects:
+                raise DownloadError(
+                    "The download URL redirected too many times."
+                )
 
             try:
-                if attempt >= self.max_redirects:
-                    raise DownloadError(
-                        "The download URL redirected too many times."
-                    )
-
                 next_url = urljoin(
                     str(response.url),
                     location,
                 )
 
-                _check_url(next_url)
+            except ValueError as exc:
+                raise DownloadError(
+                    "The server returned an invalid redirect."
+                ) from exc
 
-                if _origin(current) != _origin(next_url):
-                    request_headers = _strip_sensitive(
-                        request_headers
+            _check_url(next_url)
+
+            if _origin(current) != _origin(next_url):
+
+                # Only forward ordinary download headers
+                # across different origins.
+                safe_names = {
+                    "accept",
+                    "accept-encoding",
+                    "user-agent",
+                    "range",
+                    "if-range",
+                }
+
+                request_headers = {
+                    key: value
+                    for key, value in (
+                        _strip_sensitive(
+                            request_headers
+                        ).items()
                     )
+                    if key.lower() in safe_names
+                }
 
-                current = next_url
+            current = next_url
 
-            finally:
-                response.release()
+        finally:
+            response.release()
 
-        raise DownloadError("Unable to follow download redirects.")
-
-    async def __aexit__(self, exc_type, exc, traceback):
-        if self.response is not None:
-            self.response.release()
-            self.response = None
-
-        return False
+    raise DownloadError(
+        "Unable to follow the download redirect."
+    )
 
 
 # ============================================================
-# Network error handling
+# Network errors
 # ============================================================
 
 def _net_error(exc):
@@ -483,12 +603,17 @@ def _net_error(exc):
 
     if isinstance(exc, asyncio.TimeoutError):
         return DownloadError(
-            "The download server timed out. Please try again."
+            "The download server timed out. "
+            "Please try again."
         )
 
-    if isinstance(exc, aiohttp.ClientConnectorCertificateError):
+    if isinstance(
+        exc,
+        aiohttp.ClientConnectorCertificateError,
+    ):
         return DownloadError(
-            "The download server has an invalid SSL certificate."
+            "The download server has an invalid "
+            "SSL certificate."
         )
 
     if isinstance(exc, aiohttp.InvalidURL):
@@ -502,57 +627,138 @@ def _net_error(exc):
         )
 
     return DownloadError(
-        f"Download connection failed ({type(exc).__name__})."
+        f"Download connection failed "
+        f"({type(exc).__name__})."
+    )
+
+
+def _expired_or_limited(status):
+    if status in LIMIT_STATUSES:
+        return DownloadError(
+            f"The download server is temporarily busy "
+            f"(HTTP {status}). Please try again later."
+        )
+
+    return LinkExpired(
+        f"The download server rejected the file URL "
+        f"(HTTP {status}). A fresh link is required."
     )
 
 
 def _retry_after(response):
-    value = response.headers.get("Retry-After", "").strip()
+    value = response.headers.get(
+        "Retry-After",
+        "",
+    ).strip()
+
+    if not value:
+        return None
 
     if value.isdigit():
-        return min(int(value), 120)
+        try:
+            return int(value)
+        except ValueError:
+            return None
 
-    return None
+    try:
+        date = parsedate_to_datetime(value)
 
-
-def _backoff(attempt, delay=None):
-    if delay is not None:
-        return max(1, delay)
-
-    return min(2 ** attempt, 30)
-
-
-def _expired_or_limited(status):
-    if status in EXPIRED_STATUSES:
-        return LinkExpired(
-            f"The download URL was refused or expired "
-            f"(HTTP {status})."
+        return max(
+            0,
+            int(date.timestamp() - time.time()) + 1,
         )
 
-    return DownloadError(
-        f"The download server is temporarily limiting requests "
-        f"(HTTP {status}). Please try again later."
-    )
+    except (
+        ValueError,
+        TypeError,
+        OverflowError,
+        OSError,
+    ):
+        return None
 
+
+# ============================================================
+# HTTP status handling - V6.1
+# ============================================================
 
 def _check_status(response, ranged=False):
     status = response.status
 
+    host = getattr(
+        getattr(response, "url", None),
+        "host",
+        "unknown",
+    )
+
+    # Successful file response.
+
+    if status in (200, 206):
+        return
+
+    # HTTP 204 and 205 return no usable file data.
+
+    if status in (204, 205):
+
+        log.warning(
+            "HTTP %d empty response | host=%s range=%s",
+            status,
+            host,
+            ranged,
+        )
+
+        if ranged:
+            log.warning(
+                "Empty Range response. "
+                "Switching to normal GET."
+            )
+
+            raise _NoRange()
+
+        log.warning(
+            "Normal GET returned HTTP %d. "
+            "Requesting URL recovery.",
+            status,
+        )
+
+        raise LinkExpired(
+            f"The download server returned HTTP {status} "
+            "without file data. A fresh download URL "
+            "is required."
+        )
+
+    # Expired or restricted file URL.
+
     if status in EXPIRED_STATUSES:
         raise _Blocked(status)
 
-    if ranged and status in {400, 416}:
+    # Range request rejected.
+
+    if ranged and status in (
+        400,
+        404,
+        416,
+        520,
+    ):
+        log.warning(
+            "Range rejected | host=%s HTTP=%d",
+            host,
+            status,
+        )
+
         raise _NoRange()
+
+    # Normal GET rejected.
 
     if status == 400:
         raise _BadRequest(
-            "The download server rejected the file URL "
-            "(HTTP 400), even without a Range request."
+            "The server rejected the download URL "
+            "(HTTP 400)."
         )
 
     if status == 404:
-        raise DownloadError(
-            "The requested file was not found (HTTP 404)."
+        raise LinkExpired(
+            "The download URL returned HTTP 404. "
+            "A fresh download URL is required."
         )
 
     if status == 416:
@@ -560,83 +766,170 @@ def _check_status(response, ranged=False):
             "The server rejected the requested file range."
         )
 
+    if status == 431:
+        raise DownloadError(
+            "The download server rejected oversized "
+            "request headers (HTTP 431)."
+        )
+
+    # Retry temporary upstream failures.
+
     if status in RETRY_STATUSES:
+        log.warning(
+            "Retryable upstream HTTP %d | host=%s",
+            status,
+            host,
+        )
+
         raise _Retry(
             f"HTTP {status}",
             delay=_retry_after(response),
             status=status,
         )
 
-    if status not in {200, 206}:
-        raise DownloadError(
-            f"Download server returned HTTP {status}."
-        )
+    raise DownloadError(
+        f"Download server returned HTTP {status}."
+    )
 
+
+# ============================================================
+# Content validation
+# ============================================================
 
 def _check_content(response, check_html=True):
     content_type = (
         response.headers.get("Content-Type", "")
-        .partition(";")[0]
+        .split(";", 1)[0]
         .strip()
         .lower()
     )
 
     if check_html and content_type in HTML_TYPES:
         raise NotAFile(
-            "The download URL returned a web page instead "
-            "of the requested file."
+            "The server returned a web page "
+            "instead of a downloadable file."
         )
 
-    encoding = (
-        response.headers.get("Content-Encoding", "")
-        .strip()
-        .lower()
-    )
+    encoding = response.headers.get(
+        "Content-Encoding",
+        "",
+    ).strip().lower()
 
-    if encoding not in {"", "identity"}:
+    if encoding not in ("", "identity"):
         raise DownloadError(
-            "The server returned an encoded response instead "
-            "of the original file."
+            "The download server returned an "
+            "unsupported encoded response."
         )
 
     return content_type
 
 
 def _content_length(response):
-    value = response.headers.get("Content-Length", "").strip()
+    value = response.headers.get(
+        "Content-Length"
+    )
 
-    if value.isdigit():
-        return int(value)
+    if value is None:
+        return None
 
-    return None
+    try:
+        length = int(value)
+
+        if length < 0:
+            raise ValueError
+
+        return length
+
+    except (ValueError, TypeError) as exc:
+        raise DownloadError(
+            "The server returned an invalid file size."
+        ) from exc
 
 
 def _parse_range(response):
-    value = response.headers.get("Content-Range", "").strip()
+    value = response.headers.get(
+        "Content-Range",
+        "",
+    ).strip()
 
     match = re.fullmatch(
         r"bytes\s+(\d+)-(\d+)/(\d+)",
         value,
-        flags=re.IGNORECASE,
+        re.IGNORECASE,
     )
 
     if not match:
         return None
 
-    start, end, total = map(int, match.groups())
+    try:
+        start, end, total = map(
+            int,
+            match.groups(),
+        )
 
-    if start > end or end >= total:
+    except ValueError:
+        return None
+
+    if (
+        total <= 0
+        or start < 0
+        or end < start
+        or end >= total
+    ):
+        return None
+
+    length = _content_length(response)
+
+    if (
+        length is not None
+        and length != end - start + 1
+    ):
         return None
 
     return start, end, total
 
 
+# ============================================================
+# Retry management
+# ============================================================
+
+def _backoff(attempt, delay=None):
+    if delay is not None:
+        return max(1, int(delay))
+
+    return min(
+        30,
+        2 ** max(0, attempt - 1),
+    )
+
+
 async def _wait_retry(exc, attempt):
     status = getattr(exc, "status", 0)
 
-    if attempt > MAX_RETRIES:
+    if isinstance(
+        exc,
+        (
+            aiohttp.InvalidURL,
+            aiohttp.ClientConnectorCertificateError,
+        ),
+    ):
+        raise _net_error(exc) from exc
+
+    original = getattr(exc, "os_error", None)
+
+    if getattr(original, "errno", None) == errno.EACCES:
+        raise _net_error(exc) from exc
+
+    if attempt >= MAX_RETRIES:
+
         if status in LIMIT_STATUSES:
-            raise _Blocked(status)
+            raise _Blocked(status) from exc
+
+        if status:
+            raise DownloadError(
+                f"The download server returned HTTP "
+                f"{status} after {MAX_RETRIES} attempts."
+            ) from exc
 
         if isinstance(exc, _Retry):
             raise DownloadError(
@@ -650,10 +943,18 @@ async def _wait_retry(exc, attempt):
         getattr(exc, "delay", None),
     )
 
+    if delay > 120:
+        raise DownloadError(
+            "The download server requested a long wait. "
+            "Please try again later."
+        ) from exc
+
     log.warning(
-        "Download retry %d/%d: %s, waiting %s seconds",
+        "Download retry %d/%d | status=%s "
+        "error=%s delay=%ds",
         attempt,
         MAX_RETRIES,
+        status or "-",
         type(exc).__name__,
         delay,
     )
@@ -665,26 +966,45 @@ async def _wait_retry(exc, attempt):
 # Filename detection
 # ============================================================
 
-def filename_from_headers(headers, url, content_type=""):
+def filename_from_headers(
+    headers,
+    url,
+    content_type="",
+):
     filename = ""
 
-    disposition = headers.get("Content-Disposition", "")
+    disposition = headers.get(
+        "Content-Disposition",
+        "",
+    )
 
     if disposition:
         try:
             message = Message()
+
             message["Content-Disposition"] = disposition
 
             filename = message.get_filename() or ""
 
-        except (ValueError, TypeError, LookupError):
+        except (
+            ValueError,
+            TypeError,
+            LookupError,
+        ):
             filename = ""
 
     if not filename:
         path = urlsplit(str(url)).path
-        filename = unquote(os.path.basename(path))
 
-    filename = str(filename).replace("\\", "/")
+        filename = unquote(
+            os.path.basename(path)
+        )
+
+    filename = str(filename).replace(
+        "\\",
+        "/",
+    )
+
     filename = os.path.basename(filename)
 
     filename = toolkits.clean_filename(
@@ -692,7 +1012,10 @@ def filename_from_headers(headers, url, content_type=""):
         "file",
     )
 
-    if not os.path.splitext(filename)[1] and content_type:
+    if (
+        not os.path.splitext(filename)[1]
+        and content_type
+    ):
         extension = mimetypes.guess_extension(
             content_type,
             strict=False,
@@ -708,17 +1031,18 @@ def filename_from_headers(headers, url, content_type=""):
 
 
 # ============================================================
-# Progress state
+# Download progress
 # ============================================================
 
 class _State:
 
     def __init__(self, total, progress):
-        self.total = int(total or 0)
+        self.total = _safe_int(total)
         self.done = 0
         self.progress = progress
         self.last_report = 0.0
         self.lock = asyncio.Lock()
+        self.etag = None
 
     def reset(self):
         self.done = 0
@@ -734,6 +1058,7 @@ class _State:
 
         if now - self.last_report >= 0.5:
             self.last_report = now
+
             await self.report()
 
     async def report(self):
@@ -771,18 +1096,14 @@ async def probe(
     check_html=True,
     use_range=True,
 ):
-    """
-    Determine file information.
-
-    If the server rejects bytes=0-0 with HTTP 400 or 416,
-    automatically retry using a normal GET request.
-    """
-
     base_headers = _clean_headers(headers)
+
     ranged = bool(use_range)
+
     attempts = 0
 
     while True:
+
         request_headers = base_headers.copy()
 
         if ranged:
@@ -797,7 +1118,8 @@ async def probe(
             ) as response:
 
                 log.info(
-                    "Download probe: host=%s status=%d range=%s",
+                    "Download probe | host=%s "
+                    "status=%d range=%s",
                     response.url.host,
                     response.status,
                     ranged,
@@ -817,6 +1139,7 @@ async def probe(
                 size = 0
 
                 if response.status == 206:
+
                     parsed = _parse_range(response)
 
                     if not parsed:
@@ -834,8 +1157,7 @@ async def probe(
                             raise _NoRange()
 
                         raise DownloadError(
-                            "The server returned an incorrect "
-                            "starting file position."
+                            "Invalid starting file position."
                         )
 
                     if ranged and end != 0:
@@ -844,16 +1166,21 @@ async def probe(
                     if not ranged and end != total - 1:
                         raise DownloadError(
                             "The server returned only part "
-                            "of the requested file."
+                            "of the file."
                         )
 
                     size = total
                     supports_ranges = ranged
 
                 else:
-                    length = _content_length(response)
+                    length = _content_length(
+                        response
+                    )
 
                     if length == 0:
+                        if ranged:
+                            raise _NoRange()
+
                         raise DownloadError(
                             "The requested file is empty."
                         )
@@ -866,12 +1193,27 @@ async def probe(
                     content_type,
                 )
 
+                etag = response.headers.get(
+                    "ETag",
+                    "",
+                ).strip()
+
+                # Weak entity tags cannot safely validate
+                # parallel segments or resumed downloads.
+
+                if (
+                    not etag.startswith('"')
+                    or not etag.endswith('"')
+                ):
+                    etag = None
+
                 return {
                     "url": str(response.url),
                     "size": size,
                     "ranges": supports_ranges,
                     "content_type": content_type,
                     "name": name,
+                    "etag": etag,
                 }
 
         except _NoRange:
@@ -882,15 +1224,18 @@ async def probe(
 
             log.warning(
                 "Range probe rejected. "
-                "Retrying with a normal GET request."
+                "Retrying with normal GET."
             )
 
             ranged = False
             attempts = 0
+
             continue
 
         except _Blocked as exc:
-            raise _expired_or_limited(exc.status) from exc
+            raise _expired_or_limited(
+                exc.status
+            ) from exc
 
         except asyncio.CancelledError:
             raise
@@ -903,10 +1248,14 @@ async def probe(
             asyncio.TimeoutError,
             _Retry,
         ) as exc:
+
             attempts += 1
 
             try:
-                await _wait_retry(exc, attempts)
+                await _wait_retry(
+                    exc,
+                    attempts,
+                )
 
             except _Blocked as blocked:
                 raise _expired_or_limited(
@@ -915,21 +1264,36 @@ async def probe(
 
 
 # ============================================================
-# Direct URL support
+# Direct file link support
 # ============================================================
 
 async def probe_item(url):
     _check_url(url)
 
-    async with _session(limit=2) as session:
-        details = await probe(
-            session,
-            url,
-            headers={},
-            check_html=True,
-        )
+    try:
+        async with _session(limit=2) as session:
+
+            details = await probe(
+                session,
+                url,
+                headers={},
+                check_html=True,
+            )
+
+    except LinkExpired as exc:
+        raise DownloadError(
+            "The direct download URL did not return "
+            "a usable file. Please send a working link."
+        ) from exc
+
+    except (
+        aiohttp.ClientError,
+        asyncio.TimeoutError,
+    ) as exc:
+        raise _net_error(exc) from exc
 
     name = details["name"]
+
     content_type = details["content_type"]
 
     return {
@@ -949,6 +1313,23 @@ async def probe_item(url):
 
 
 # ============================================================
+# Disk-space protection
+# ============================================================
+
+def _check_disk(size=0):
+    if size and not toolkits.disk_fits(size):
+        raise DownloadError(
+            "The server does not have enough "
+            "free disk space."
+        )
+
+    if toolkits.free_disk() < toolkits.DISK_MARGIN:
+        raise DownloadError(
+            "The server is running out of disk space."
+        )
+
+
+# ============================================================
 # Segment download
 # ============================================================
 
@@ -962,14 +1343,21 @@ async def _get_range(
     state,
 ):
     position = start
+
     attempts = 0
 
     while position <= end:
-        request_headers = _clean_headers(headers)
+
+        request_headers = _clean_headers(
+            headers
+        )
 
         request_headers["Range"] = (
             f"bytes={position}-{end}"
         )
+
+        if state.etag:
+            request_headers["If-Range"] = state.etag
 
         try:
             async with _Open(
@@ -1007,11 +1395,27 @@ async def _get_range(
                         "The file size changed during downloading."
                     )
 
+                response_etag = response.headers.get(
+                    "ETag"
+                )
+
+                if (
+                    state.etag
+                    and response_etag
+                    and response_etag != state.etag
+                ):
+                    raise DownloadError(
+                        "The file changed during downloading."
+                    )
+
                 await fh.seek(position)
 
-                async for block in response.content.iter_chunked(
-                    BLOCK_SIZE
+                async for block in (
+                    response.content.iter_chunked(
+                        BLOCK_SIZE
+                    )
                 ):
+
                     if not block:
                         continue
 
@@ -1020,11 +1424,14 @@ async def _get_range(
                     if len(block) > remaining:
                         raise _NoRange()
 
-                    written = await fh.write(block)
+                    written = await fh.write(
+                        block
+                    )
 
                     if written != len(block):
                         raise DownloadError(
-                            "Failed to write the complete file segment."
+                            "Could not save the complete "
+                            "download segment."
                         )
 
                     position += written
@@ -1033,7 +1440,7 @@ async def _get_range(
 
                 if position <= end:
                     raise _Retry(
-                        "The segment connection closed early."
+                        "The segment connection ended early."
                     )
 
                 return
@@ -1046,8 +1453,13 @@ async def _get_range(
             asyncio.TimeoutError,
             _Retry,
         ) as exc:
+
             attempts += 1
-            await _wait_retry(exc, attempts)
+
+            await _wait_retry(
+                exc,
+                attempts,
+            )
 
 
 # ============================================================
@@ -1063,27 +1475,54 @@ async def _segmented(
     connections,
     state,
 ):
-    segment_size = size // max(1, connections * 2)
+    segment_size = size // max(
+        1,
+        connections * 2,
+    )
 
     segment_size = min(
         MAX_SEGMENT,
-        max(MIN_SEGMENT, segment_size),
+        max(
+            MIN_SEGMENT,
+            segment_size,
+        ),
     )
 
     boundaries = iter(
-        range(0, size, segment_size)
+        range(
+            0,
+            size,
+            segment_size,
+        )
     )
 
-    async with aiofiles.open(dest, "wb") as output:
+    _check_disk(size)
+
+    async with aiofiles.open(
+        dest,
+        "wb",
+    ) as output:
+
         await output.truncate(size)
 
     async def worker():
-        async with aiofiles.open(dest, "r+b") as output:
+
+        async with aiofiles.open(
+            dest,
+            "r+b",
+        ) as output:
+
             while True:
-                offset = next(boundaries, None)
+
+                offset = next(
+                    boundaries,
+                    None,
+                )
 
                 if offset is None:
                     return
+
+                _check_disk()
 
                 last_byte = min(
                     offset + segment_size,
@@ -1110,8 +1549,8 @@ async def _segmented(
     )
 
     log.info(
-        "Starting parallel download: "
-        "connections=%d size=%d segment=%d",
+        "Parallel download | connections=%d "
+        "size=%d segment_size=%d",
         worker_count,
         size,
         segment_size,
@@ -1142,7 +1581,7 @@ async def _segmented(
 
 
 # ============================================================
-# Single connection download
+# Single-connection download
 # ============================================================
 
 async def _single(
@@ -1157,11 +1596,20 @@ async def _single(
     position = 0
     attempts = 0
     disk_checked = 0
-    expected = int(size or 0)
 
-    base_headers = _clean_headers(headers)
+    expected = _safe_int(size)
 
-    async with aiofiles.open(dest, "wb") as output:
+    base_headers = _clean_headers(
+        headers
+    )
+
+    if expected:
+        state.total = expected
+
+    async with aiofiles.open(
+        dest,
+        "wb",
+    ) as output:
 
         async def restart():
             nonlocal position, disk_checked
@@ -1175,15 +1623,27 @@ async def _single(
             state.reset()
 
         while True:
-            if position and not ranges:
+
+            if position and (
+                not ranges or not state.etag
+            ):
                 await restart()
 
-            resuming = bool(position and ranges)
+            resuming = bool(
+                position
+                and ranges
+                and state.etag
+            )
+
             request_headers = base_headers.copy()
 
             if resuming:
                 request_headers["Range"] = (
                     f"bytes={position}-"
+                )
+
+                request_headers["If-Range"] = (
+                    state.etag
                 )
 
             try:
@@ -1195,8 +1655,8 @@ async def _single(
                 ) as response:
 
                     log.info(
-                        "Single download: host=%s status=%d "
-                        "resume=%s",
+                        "Single download | "
+                        "host=%s status=%d resume=%s",
                         response.url.host,
                         response.status,
                         resuming,
@@ -1209,15 +1669,31 @@ async def _single(
 
                     _check_content(response)
 
+                    response_etag = response.headers.get(
+                        "ETag",
+                        "",
+                    ).strip()
+
+                    if (
+                        resuming
+                        and response_etag
+                        and response_etag != state.etag
+                    ):
+                        raise _NoRange()
+
                     if response.status == 206:
-                        parsed = _parse_range(response)
+
+                        parsed = _parse_range(
+                            response
+                        )
 
                         if not parsed:
                             if resuming:
                                 raise _NoRange()
 
                             raise DownloadError(
-                                "The server returned invalid file data."
+                                "The server returned an "
+                                "invalid partial file."
                             )
 
                         start, end, total = parsed
@@ -1230,37 +1706,42 @@ async def _single(
                                 raise _NoRange()
 
                             raise DownloadError(
-                                "The server returned an incomplete range."
+                                "The server returned an "
+                                "incomplete file range."
                             )
 
                         if expected and total != expected:
                             raise DownloadError(
-                                "The file changed during downloading."
+                                "The file size changed "
+                                "during downloading."
                             )
 
                         if not expected:
-                            if not toolkits.disk_fits(total):
-                                raise DownloadError(
-                                    "Not enough available disk space."
-                                )
+                            _check_disk(total)
 
                             expected = total
                             state.total = total
 
                     else:
+
                         if resuming:
                             log.warning(
-                                "Resume ignored. Restarting file."
+                                "Resume ignored. "
+                                "Restarting from the beginning."
                             )
 
                             ranges = False
+
                             await restart()
 
-                        length = _content_length(response)
+                        length = _content_length(
+                            response
+                        )
 
                         if length == 0:
                             raise DownloadError(
-                                "The requested file is empty."
+                                "The download server returned "
+                                "an empty file."
                             )
 
                         if (
@@ -1269,21 +1750,29 @@ async def _single(
                             and length != expected
                         ):
                             raise DownloadError(
-                                "The server returned a different "
-                                "file size than expected."
+                                "The downloaded file size "
+                                "does not match the expected size."
                             )
 
                         if not expected and length:
-                            if not toolkits.disk_fits(length):
-                                raise DownloadError(
-                                    "Not enough free disk space."
-                                )
+                            _check_disk(length)
 
                             expected = length
-                            state.total = expected
+                            state.total = length
 
-                    async for block in response.content.iter_chunked(
-                        BLOCK_SIZE
+                    if position == 0:
+                        if (
+                            response_etag.startswith('"')
+                            and response_etag.endswith('"')
+                        ):
+                            state.etag = response_etag
+                        else:
+                            state.etag = None
+
+                    async for block in (
+                        response.content.iter_chunked(
+                            BLOCK_SIZE
+                        )
                     ):
                         if not block:
                             continue
@@ -1297,7 +1786,18 @@ async def _single(
                                 "than expected."
                             )
 
-                        written = await output.write(block)
+                        if (
+                            position == 0
+                            or position - disk_checked
+                            >= DISK_CHECK_EVERY
+                        ):
+                            _check_disk()
+
+                            disk_checked = position
+
+                        written = await output.write(
+                            block
+                        )
 
                         if written != len(block):
                             raise DownloadError(
@@ -1308,38 +1808,29 @@ async def _single(
 
                         await state.add(written)
 
-                        if (
-                            position - disk_checked
-                            >= DISK_CHECK_EVERY
-                        ):
-                            disk_checked = position
-
-                            if (
-                                toolkits.free_disk()
-                                < toolkits.DISK_MARGIN
-                            ):
-                                raise DownloadError(
-                                    "The server is running out "
-                                    "of disk space."
-                                )
-
                 if expected and position < expected:
                     raise _Retry(
                         "The download connection ended early."
                     )
 
-                if position == 0:
+                if position <= 0:
                     raise DownloadError(
                         "No file data was received."
                     )
 
                 await output.flush()
+
+                log.info(
+                    "Single download completed | bytes=%d",
+                    position,
+                )
+
                 return
 
             except _NoRange:
                 if not resuming:
                     raise DownloadError(
-                        "The download server rejected the file."
+                        "The server rejected the file response."
                     )
 
                 log.warning(
@@ -1350,6 +1841,7 @@ async def _single(
                 ranges = False
 
                 await restart()
+
                 continue
 
             except asyncio.CancelledError:
@@ -1360,6 +1852,7 @@ async def _single(
                 asyncio.TimeoutError,
                 _Retry,
             ) as exc:
+
                 attempts += 1
 
                 await _wait_retry(
@@ -1375,22 +1868,76 @@ async def _single(
 def _levels(connections):
     current = max(
         1,
-        min(int(connections), MAX_CONNECTIONS),
+        min(
+            _safe_int(connections, 1),
+            MAX_CONNECTIONS,
+        ),
     )
 
     result = []
 
     while current > 1:
+
         result.append(current)
 
         if current <= 4:
             break
 
-        current = max(1, current // 2)
+        current = max(
+            1,
+            current // 2,
+        )
 
     result.append(1)
 
     return result
+
+
+# ============================================================
+# Final file verification
+# ============================================================
+
+async def _verify_download(
+    dest,
+    expected,
+    state,
+):
+    if not os.path.isfile(dest):
+        raise DownloadError(
+            "The downloaded file was not created."
+        )
+
+    written = os.path.getsize(dest)
+
+    if written <= 0:
+        raise DownloadError(
+            "The downloaded file is empty."
+        )
+
+    if expected and written != expected:
+        raise DownloadError(
+            "Incomplete download: "
+            f"{toolkits.human_size(written)} of "
+            f"{toolkits.human_size(expected)}."
+        )
+
+    if written != state.done:
+        raise DownloadError(
+            "The downloaded byte count does not match "
+            "the saved file."
+        )
+
+    state.total = written
+    state.done = written
+
+    await state.report()
+
+    log.info(
+        "Download verification passed | bytes=%d",
+        written,
+    )
+
+    return written
 
 
 # ============================================================
@@ -1404,10 +1951,10 @@ async def fetch(
     progress=None,
 ):
     """
-    Download an item to the destination path.
+    Download a file to the destination path.
 
     Returns:
-        Number of bytes successfully downloaded.
+        Number of successfully downloaded bytes.
 
     Raises:
         DownloadError
@@ -1430,6 +1977,8 @@ async def fetch(
 
     _check_url(url)
 
+    is_diskwala = _is_diskwala(item)
+
     source = str(
         item.get("source") or "direct"
     ).lower()
@@ -1438,49 +1987,105 @@ async def fetch(
         item.get("headers") or {}
     )
 
+    connections = max(
+        1,
+        min(
+            _safe_int(connections, 1),
+            MAX_CONNECTIONS,
+        ),
+    )
+
+    metadata_size = _safe_int(
+        item.get("size")
+    )
+
+    state = _State(
+        metadata_size,
+        progress,
+    )
+
+    log.info(
+        "Download Engine V%s | "
+        "source=%s host=%s connections=%d",
+        VERSION,
+        source,
+        _safe_host(url),
+        connections,
+    )
+
     try:
-        connections = max(
-            1,
-            min(
-                int(connections or 1),
-                MAX_CONNECTIONS,
-            ),
-        )
+        _check_disk(metadata_size)
 
-    except (ValueError, TypeError):
-        connections = 1
-
-    state = _State(0, progress)
-
-    try:
         async with _session(
             limit=connections + 2
         ) as session:
 
-            log.info(
-                "Starting download: source=%s connections=%d",
-                source,
-                connections,
-            )
+            # ------------------------------------------------
+            # Avoid an unnecessary probe for normal-speed
+            # DiskWala downloads.
+            # ------------------------------------------------
 
-            info = await probe(
-                session,
-                url,
-                headers=headers,
-                check_html=True,
-            )
+            if is_diskwala and connections == 1:
 
-            size = int(info.get("size") or 0)
+                log.info(
+                    "DiskWala direct GET enabled. "
+                    "Skipping separate download probe."
+                )
+
+                await _single(
+                    session,
+                    url,
+                    headers,
+                    dest,
+                    metadata_size,
+                    False,
+                    state,
+                )
+
+                return await _verify_download(
+                    dest,
+                    state.total or metadata_size,
+                    state,
+                )
+
+            # ------------------------------------------------
+            # Probe for parallel download support.
+            # ------------------------------------------------
+
+            try:
+                info = await probe(
+                    session,
+                    url,
+                    headers=headers,
+                    check_html=True,
+                    use_range=True,
+                )
+
+            except LinkExpired:
+                log.warning(
+                    "Download probe did not return a usable "
+                    "file URL | source=%s",
+                    source,
+                )
+
+                raise
+
+            size = _safe_int(
+                info.get("size")
+            )
 
             if not size:
-                try:
-                    size = max(
-                        0,
-                        int(item.get("size") or 0),
-                    )
+                size = metadata_size
 
-                except (ValueError, TypeError):
-                    size = 0
+            if (
+                metadata_size
+                and size
+                and metadata_size != size
+            ):
+                raise DownloadError(
+                    "The resolved file size does not "
+                    "match the download server."
+                )
 
             supports_ranges = bool(
                 info.get("ranges")
@@ -1488,33 +2093,40 @@ async def fetch(
 
             state.total = size
 
-            if size and not toolkits.disk_fits(size):
-                raise DownloadError(
-                    "The server does not have enough "
-                    "free space for this file."
-                )
+            state.etag = info.get("etag")
+
+            _check_disk(size)
 
             log.info(
-                "File information: size=%d ranges=%s",
+                "File information | "
+                "size=%d ranges=%s strong_etag=%s",
                 size,
                 supports_ranges,
+                bool(state.etag),
             )
 
-            # Use the original URL so each redirect is checked
-            # and sensitive headers are handled consistently.
-            work_url = url
+            # Only combine concurrent segments when the
+            # server provides a strong entity validator.
 
             if (
                 supports_ranges
+                and state.etag
                 and connections > 1
                 and size >= MIN_SPLIT_SIZE
             ):
-                levels = _levels(connections)
+                levels = _levels(
+                    connections
+                )
 
             else:
                 levels = [1]
 
+            # ------------------------------------------------
+            # Download using available connection levels.
+            # ------------------------------------------------
+
             for count in levels:
+
                 if count > 1 and not supports_ranges:
                     continue
 
@@ -1522,9 +2134,10 @@ async def fetch(
 
                 try:
                     if count > 1:
+
                         await _segmented(
                             session,
-                            work_url,
+                            url,
                             headers,
                             dest,
                             size,
@@ -1535,7 +2148,7 @@ async def fetch(
                     else:
                         await _single(
                             session,
-                            work_url,
+                            url,
                             headers,
                             dest,
                             size,
@@ -1546,6 +2159,7 @@ async def fetch(
                     break
 
                 except _NoRange:
+
                     if count == 1:
                         raise DownloadError(
                             "The server refused the download."
@@ -1556,12 +2170,20 @@ async def fetch(
                         "Switching to normal GET."
                     )
 
+                    toolkits.remove_file(dest)
+
                     supports_ranges = False
+
                     state.reset()
+
                     continue
 
                 except _Blocked as exc:
-                    if count == 1:
+
+                    if (
+                        count == 1
+                        or exc.status in LIMIT_STATUSES
+                    ):
                         raise _expired_or_limited(
                             exc.status
                         ) from exc
@@ -1573,7 +2195,10 @@ async def fetch(
                         count,
                     )
 
+                    toolkits.remove_file(dest)
+
                     state.reset()
+
                     continue
 
             else:
@@ -1581,82 +2206,99 @@ async def fetch(
                     "All available download methods failed."
                 )
 
-        written = os.path.getsize(dest)
+        # ----------------------------------------------------
+        # Verify the saved file.
+        # ----------------------------------------------------
 
-        if written <= 0:
-            raise DownloadError(
-                "The downloaded file is empty."
-            )
-
-        expected = state.total or size
-
-        if expected and written != expected:
-            raise DownloadError(
-                "Incomplete download: "
-                f"{toolkits.human_size(written)} of "
-                f"{toolkits.human_size(expected)}."
-            )
-
-        if written != state.done:
-            raise DownloadError(
-                "The downloaded byte count does not match "
-                "the saved file."
-            )
-
-        state.done = written
-        state.total = written
-
-        await state.report()
-
-        log.info(
-            "Download completed successfully: %d bytes",
-            written,
+        return await _verify_download(
+            dest,
+            state.total or size,
+            state,
         )
 
-        return written
-
     except asyncio.CancelledError:
-        log.info("Download cancelled.")
+
+        log.info(
+            "Download cancelled."
+        )
+
+        toolkits.remove_file(dest)
+
         raise
 
     except _BadRequest as exc:
-        log.warning(
-            "Normal download request returned HTTP 400. "
-            "Source=%s",
-            source,
-        )
 
-        if (
-            source == "diskwala"
-            and (item.get("ref") or {}).get("share")
-        ):
+        toolkits.remove_file(dest)
+
+        if is_diskwala:
             raise LinkExpired(
-                "Diskwala rejected the generated download "
-                "URL (HTTP 400). A fresh link is required."
+                "DiskWala rejected the download URL "
+                "(HTTP 400). A fresh link is required."
             ) from exc
 
-        raise DownloadError(str(exc)) from exc
+        raise DownloadError(
+            str(exc)
+        ) from exc
 
     except _Blocked as exc:
-        raise _expired_or_limited(
+
+        toolkits.remove_file(dest)
+
+        error = _expired_or_limited(
             exc.status
+        )
+
+        if not is_diskwala:
+            raise DownloadError(
+                str(error)
+            ) from exc
+
+        raise error from exc
+
+    except LinkExpired as exc:
+
+        toolkits.remove_file(dest)
+
+        if is_diskwala:
+            log.warning(
+                "DiskWala URL recovery requested | host=%s",
+                _safe_host(url),
+            )
+
+            raise
+
+        raise DownloadError(
+            "The direct download URL did not return "
+            "a usable file. Please provide a working link."
         ) from exc
 
     except _Retry as exc:
+
+        toolkits.remove_file(dest)
+
         raise DownloadError(
             "The download server is temporarily unavailable."
         ) from exc
 
     except DownloadError:
+
+        toolkits.remove_file(dest)
+
         raise
 
     except (
         aiohttp.ClientError,
         asyncio.TimeoutError,
     ) as exc:
+
+        toolkits.remove_file(dest)
+
         raise _net_error(exc) from exc
 
     except OSError as exc:
+
+        toolkits.remove_file(dest)
+
         if exc.errno == errno.ENOSPC:
             raise DownloadError(
                 "The server disk is full."
@@ -1669,5 +2311,180 @@ async def fetch(
             ) from exc
 
         raise DownloadError(
-            f"File operation failed ({type(exc).__name__})."
+            f"File operation failed "
+            f"({type(exc).__name__})."
         ) from exc
+
+
+# ============================================================
+# Local HTTP status self-tests
+# ============================================================
+
+def _run_self_tests():
+    from types import SimpleNamespace
+
+    def response(status):
+        return SimpleNamespace(
+            status=status,
+            headers={},
+            url=SimpleNamespace(
+                host="test.invalid"
+            ),
+        )
+
+    def expect_error(
+        status,
+        ranged,
+        expected_error,
+    ):
+        try:
+            _check_status(
+                response(status),
+                ranged=ranged,
+            )
+
+        except expected_error:
+            print(
+                f"PASS: HTTP {status} "
+                f"range={ranged} -> "
+                f"{expected_error.__name__}"
+            )
+
+            return
+
+        raise RuntimeError(
+            f"HTTP {status} recovery test failed."
+        )
+
+    print("=" * 60)
+    print("DiskwalaV1 Download Engine V6.1")
+    print("Running local HTTP recovery tests")
+    print("=" * 60)
+
+    for status in (200, 206):
+        _check_status(
+            response(status)
+        )
+
+        print(
+            f"PASS: HTTP {status} accepted."
+        )
+
+    for status in (204, 205):
+
+        expect_error(
+            status,
+            True,
+            _NoRange,
+        )
+
+        expect_error(
+            status,
+            False,
+            LinkExpired,
+        )
+
+    expect_error(
+        400,
+        True,
+        _NoRange,
+    )
+
+    expect_error(
+        400,
+        False,
+        _BadRequest,
+    )
+
+    expect_error(
+        404,
+        True,
+        _NoRange,
+    )
+
+    expect_error(
+        404,
+        False,
+        LinkExpired,
+    )
+
+    expect_error(
+        416,
+        True,
+        _NoRange,
+    )
+
+    expect_error(
+        431,
+        False,
+        DownloadError,
+    )
+
+    for status in (401, 403, 410):
+        expect_error(
+            status,
+            False,
+            _Blocked,
+        )
+
+    for status in (
+        408,
+        425,
+        429,
+        500,
+        502,
+        503,
+        504,
+        520,
+        521,
+        522,
+        523,
+        524,
+    ):
+        expect_error(
+            status,
+            False,
+            _Retry,
+        )
+
+    expect_error(
+        520,
+        True,
+        _NoRange,
+    )
+
+    for url in (
+        "http://127.0.0.1/file",
+        "http://localhost/file",
+        "http://192.168.1.1/file",
+        "http://[::1]/file",
+        "file:///example",
+    ):
+        try:
+            _check_url(url)
+
+        except DownloadError:
+            print(
+                "PASS: Restricted address blocked."
+            )
+
+        else:
+            raise RuntimeError(
+                "Restricted URL validation failed."
+            )
+
+    print("=" * 60)
+    print("ALL LOCAL HTTP RECOVERY TESTS PASSED")
+    print("=" * 60)
+
+
+# ============================================================
+# Optional standalone self-test
+# ============================================================
+
+if __name__ == "__main__":
+    logging.basicConfig(
+        level=logging.INFO
+    )
+
+    _run_self_tests()
