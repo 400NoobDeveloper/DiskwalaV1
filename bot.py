@@ -1,332 +1,71 @@
 """
-DiskwalaV1 - HTTP Recovery V4
+DiskwalaV1 - HTTP Recovery V5
 
-Features:
-- HTTP 431 reduced-header recovery
-- Domain-specific cookie filtering
-- HTTP 404 DiskWala URL refresh
-- HTTP 520-524 retry support
-- Range request fallback
-- Download URL prioritization
-- Video metadata validation
-- Video frame validation
+Preserves the original HTTP Recovery V4 implementation.
+
+Additional features:
+- Multiple bounded DiskWala URL refresh attempts
+- Failed URL and header tracking
+- Explicit download URL prioritization
+- Single-connection recovery without a separate probe
+- Existing video validation
+- Existing HTTP 431 recovery
 - Existing Telegram upload pipeline
 - Existing MongoDB support
-- Existing Premium user support
-- Existing health-check server
+- Existing Premium account support
 - Graceful shutdown
 """
 
 import asyncio
+import hashlib
 import json
 import logging
-import math
 import os
-import shutil
-import signal
 import sys
-import time
 
 from pathlib import Path
 from urllib.parse import urlsplit
 
-
-# Pyrogram requires an event loop before project imports.
-
-loop = asyncio.new_event_loop()
-asyncio.set_event_loop(loop)
-
-log = logging.getLogger("bot")
+import bot_v4 as legacy
 
 
 # ============================================================
 # Configuration
 # ============================================================
 
-HTTP_RECOVERY_VERSION = "4.0"
+VERSION = "5.0"
 
-HTTP_RETRY_CODES = {
-    520,
-    521,
-    522,
-    523,
-    524,
-}
+MAX_REFRESH_ATTEMPTS = 3
 
-VIDEO_EXTENSIONS = {
-    ".mp4",
-    ".mkv",
-    ".webm",
-    ".avi",
-    ".mov",
-    ".m4v",
-    ".3gp",
-    ".flv",
-    ".wmv",
-    ".mpeg",
-    ".mpg",
-    ".ts",
-    ".m2ts",
-}
-
-VIDEO_FORMATS = (
-    "mov,mp4,m4a,3gp,3g2,mj2,"
-    "matroska,webm,avi,mpegts,mpeg,"
-    "flv,asf,ogg"
+REFRESH_DELAYS = (
+    1,
+    3,
+    6,
 )
 
-
-# ============================================================
-# Cookie filtering
-# ============================================================
-
-def filter_download_cookies(cookies, direct_url):
-    """
-    Only include cookies applicable to the download URL.
-
-    Never send unrelated browser cookies to another domain.
-    """
-
-    try:
-        parsed = urlsplit(str(direct_url))
-
-        hostname = (
-            parsed.hostname or ""
-        ).lower().rstrip(".")
-
-        request_path = parsed.path or "/"
-
-        secure = parsed.scheme == "https"
-
-    except (TypeError, ValueError):
-        return []
-
-    if not hostname:
-        return []
-
-    selected = []
-    seen = set()
-
-    current_time = time.time()
-
-    for cookie in cookies or []:
-
-        if not isinstance(cookie, dict):
-            continue
-
-        name = str(
-            cookie.get("name") or ""
-        ).strip()
-
-        value = str(
-            cookie.get("value") or ""
-        )
-
-        domain = str(
-            cookie.get("domain") or ""
-        ).lower().rstrip(".")
-
-        cookie_path = str(
-            cookie.get("path") or "/"
-        )
-
-        if not name or not value or not domain:
-            continue
-
-        if any(
-            character in name or character in value
-            for character in ("\r", "\n", ";")
-        ):
-            continue
-
-        if cookie.get("secure") and not secure:
-            continue
-
-        if domain.startswith("."):
-
-            base = domain.lstrip(".")
-
-            if not (
-                hostname == base
-                or hostname.endswith("." + base)
-            ):
-                continue
-
-        elif hostname != domain:
-            continue
-
-        if not (
-            request_path == cookie_path
-            or (
-                request_path.startswith(cookie_path)
-                and (
-                    cookie_path.endswith("/")
-                    or request_path[
-                        len(cookie_path):
-                    ].startswith("/")
-                )
-            )
-        ):
-            continue
-
-        try:
-            expires = float(
-                cookie.get("expires", -1)
-            )
-
-            if expires > 0 and expires <= current_time:
-                continue
-
-        except (ValueError, TypeError):
-            continue
-
-        identity = (
-            name,
-            domain,
-            cookie_path,
-        )
-
-        if identity in seen:
-            continue
-
-        seen.add(identity)
-
-        selected.append(cookie)
-
-    selected.sort(
-        key=lambda cookie: len(
-            cookie.get("path") or "/"
-        ),
-        reverse=True,
-    )
-
-    return selected
+log = logging.getLogger("diskwala.recovery.v5")
 
 
 # ============================================================
-# Request header helpers
+# URL helpers
 # ============================================================
 
-def header_size(headers):
-    total = 0
-
-    for key, value in (headers or {}).items():
-        total += len(
-            str(key).encode("utf-8")
-        )
-
-        total += len(
-            str(value).encode("utf-8")
-        )
-
-        total += 4
-
-    return total
-
-
-def origin_only(url):
-    try:
-        parsed = urlsplit(str(url))
-
-        if parsed.scheme not in {
-            "http",
-            "https",
-        }:
-            return ""
-
-        if not parsed.hostname:
-            return ""
-
-        if parsed.username or parsed.password:
-            return ""
-
-        return (
-            f"{parsed.scheme}://{parsed.netloc}"
-        )
-
-    except (ValueError, TypeError):
-        return ""
-
-
-def reduced_headers(headers, keep_cookies=True):
-    """
-    Reduce optional browser request headers.
-
-    Never truncate a cookie or modify a signed URL.
-    """
-
-    result = {
-        "Accept": "*/*",
-        "Accept-Encoding": "identity",
-    }
-
-    for key, value in (headers or {}).items():
-
-        if value is None:
-            continue
-
-        key = str(key).strip()
-        value = str(value).strip()
-
-        if not key or not value:
-            continue
-
-        if (
-            "\r" in key
-            or "\n" in key
-            or "\r" in value
-            or "\n" in value
-        ):
-            continue
-
-        lower = key.lower()
-
-        if lower == "user-agent":
-            if len(value) <= 512:
-                result["User-Agent"] = value
-
-        elif lower == "cookie":
-            if keep_cookies:
-                result["Cookie"] = value
-
-        elif lower == "referer":
-            origin = origin_only(value)
-
-            if origin:
-                result["Referer"] = origin + "/"
-
-        elif lower == "origin":
-            origin = origin_only(value)
-
-            if origin:
-                result["Origin"] = origin
-
-        elif lower == "authorization":
-            result["Authorization"] = value
-
-        elif lower == "x-api-key":
-            result["X-API-Key"] = value
-
-    return result
-
-
-# ============================================================
-# Download URL selection
-# ============================================================
-
-def valid_download_url(value, resolver):
+def valid_url(value, resolver):
     if not isinstance(value, str):
         return False
 
     value = value.strip()
 
+    if not value:
+        return False
+
     try:
+        if not legacy.valid_download_url(value, resolver):
+            return False
+
         parsed = urlsplit(value)
 
-        if parsed.scheme not in {
-            "https",
-            "http",
-        }:
+        if parsed.scheme not in ("http", "https"):
             return False
 
         if not parsed.hostname:
@@ -335,71 +74,110 @@ def valid_download_url(value, resolver):
         if parsed.username or parsed.password:
             return False
 
-        path = parsed.path.lower()
-
-        rejected_extensions = (
-            ".jpg",
-            ".jpeg",
-            ".png",
-            ".gif",
-            ".webp",
-            ".svg",
-            ".ico",
-            ".css",
-            ".js",
-            ".html",
-            ".htm",
-            ".json",
-            ".m3u8",
-            ".mpd",
-        )
-
-        if path.endswith(rejected_extensions):
-            return False
-
-        if resolver._is_temp_info_url(value):
-            return False
-
-        rejected_paths = (
-            "/thumbnail/",
-            "/thumbnails/",
-            "/poster/",
-            "/advertisement/",
-            "/analytics/",
-        )
-
-        if any(
-            part in path
-            for part in rejected_paths
-        ):
-            return False
-
         return True
 
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, AttributeError):
         return False
 
 
-def find_best_download_url(payload, resolver):
+def request_fingerprint(item):
     """
-    Prefer explicit download fields and fileInfo.url.
-
-    Do not select arbitrary unrelated JSON URLs.
+    Identify a URL and header combination without logging
+    private download URLs, cookies or authorization data.
     """
 
-    nodes = list(
-        resolver._walk(payload)
+    url = str(item.get("url") or "")
+
+    headers = {
+        str(key).lower(): str(value)
+        for key, value in (
+            item.get("headers") or {}
+        ).items()
+    }
+
+    data = json.dumps(
+        {
+            "url": url,
+            "headers": headers,
+        },
+        sort_keys=True,
+        ensure_ascii=True,
     )
+
+    return hashlib.sha256(
+        data.encode("utf-8")
+    ).hexdigest()
+
+
+def safe_host(url):
+    try:
+        return urlsplit(
+            str(url)
+        ).hostname or "unknown"
+
+    except (ValueError, TypeError):
+        return "unknown"
+
+
+def safe_size(value):
+    try:
+        return max(0, int(value or 0))
+
+    except (ValueError, TypeError, OverflowError):
+        return 0
+
+
+def is_diskwala(item):
+    if not isinstance(item, dict):
+        return False
+
+    source = str(
+        item.get("source") or ""
+    ).lower()
+
+    reference = item.get("ref") or {}
+
+    return (
+        source == "diskwala"
+        and isinstance(reference, dict)
+        and bool(reference.get("share"))
+    )
+
+
+# ============================================================
+# Improved URL selection
+# ============================================================
+
+def find_download_url(payload, resolver):
+    """
+    Prefer explicit download fields before generic metadata URLs.
+    """
+
+    try:
+        nodes = [
+            node
+            for node in resolver._walk(payload)
+            if isinstance(node, dict)
+        ]
+
+    except (TypeError, ValueError, AttributeError):
+        return None
 
     download_keys = (
         "download_url",
         "downloadUrl",
+        "downloadURL",
         "download_link",
         "downloadLink",
+        "direct_download_url",
+        "directDownloadUrl",
         "direct_url",
         "directUrl",
         "direct_link",
         "directLink",
+    )
+
+    file_keys = (
         "file_url",
         "fileUrl",
         "file_link",
@@ -411,7 +189,6 @@ def find_best_download_url(payload, resolver):
     file_nodes = []
 
     for node in nodes:
-
         for key in (
             "fileInfo",
             "file_info",
@@ -422,447 +199,363 @@ def find_best_download_url(payload, resolver):
             if isinstance(info, dict):
                 file_nodes.append(info)
 
-    # First priority: actual file metadata.
+    # Priority 1: explicit download links.
 
-    for node in file_nodes:
-
-        for key in download_keys + ("url",):
-            value = node.get(key)
-
-            if valid_download_url(
-                value,
-                resolver,
-            ):
-                return value.strip()
-
-    # Second priority: explicit download fields.
-
-    for node in nodes:
-
+    for node in file_nodes + nodes:
         for key in download_keys:
             value = node.get(key)
 
-            if valid_download_url(
-                value,
-                resolver,
-            ):
-                return value.strip()
-
-    # Third priority: direct media files.
-
-    for node in nodes:
-
-        for key in (
-            "url",
-            "link",
-            "src",
-        ):
-            value = node.get(key)
-
-            if not valid_download_url(
-                value,
-                resolver,
-            ):
-                continue
-
-            path = urlsplit(
-                value.strip()
-            ).path.lower()
-
-            if path.endswith(
-                tuple(VIDEO_EXTENSIONS)
-                + (
-                    ".mp3",
-                    ".m4a",
-                    ".aac",
-                    ".ogg",
-                    ".wav",
-                    ".zip",
-                    ".rar",
-                    ".7z",
-                    ".pdf",
+            if valid_url(value, resolver):
+                log.info(
+                    "Selected explicit download field: %s",
+                    key,
                 )
-            ):
+
                 return value.strip()
 
-            if "/download/" in path:
-                return value.strip()
+    # Priority 2: explicit file links.
 
-            if (
-                node.get("name")
-                or node.get("filename")
-                or node.get("fileName")
-            ) and (
-                node.get("size")
-                or node.get("fileSize")
-                or node.get("mimeType")
-            ):
-                return value.strip()
-
-    # Fourth priority: explicit streaming file URLs.
-
-    for node in nodes:
-
-        for key in (
-            "stream_url",
-            "streamUrl",
-            "stream_link",
-            "streamLink",
-        ):
+    for node in file_nodes + nodes:
+        for key in file_keys:
             value = node.get(key)
 
-            if valid_download_url(
-                value,
-                resolver,
-            ):
+            if valid_url(value, resolver):
+                log.info(
+                    "Selected file URL field: %s",
+                    key,
+                )
+
                 return value.strip()
 
-    return None
+    # Priority 3: file metadata URL.
 
+    for node in file_nodes:
+        value = node.get("url")
 
-# ============================================================
-# Video validation
-# ============================================================
+        if valid_url(value, resolver):
+            log.info(
+                "Selected file metadata URL."
+            )
 
-async def run_media_command(arguments, timeout):
-    process = None
+            return value.strip()
+
+    # Priority 4: retain the original V4 fallback.
 
     try:
-        process = await asyncio.create_subprocess_exec(
-            *arguments,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        return legacy.find_best_download_url(
+            payload,
+            resolver,
         )
 
-        stdout, stderr = await asyncio.wait_for(
-            process.communicate(),
-            timeout=timeout,
-        )
-
-        return process.returncode, stdout
-
-    finally:
-        if process is not None:
-            if process.returncode is None:
-
-                try:
-                    process.kill()
-                except ProcessLookupError:
-                    pass
-
-                await process.wait()
+    except (TypeError, ValueError, AttributeError):
+        return None
 
 
-async def validate_video(path, download):
-    if not os.path.isfile(path):
-        raise download.DownloadError(
-            "Downloaded video was not found."
-        )
+# ============================================================
+# Video detection
+# ============================================================
 
-    size = os.path.getsize(path)
+def video_expected(item):
+    name = str(
+        item.get("name") or ""
+    )
 
-    if size <= 0:
-        raise download.DownloadError(
-            "Downloaded video is empty."
-        )
+    extension = Path(name).suffix.lower()
 
-    with open(path, "rb") as file:
-        sample = file.read(8192)
-
-    normalized = sample.lstrip(
-        b"\xef\xbb\xbf \t\r\n"
+    media = str(
+        item.get("media") or ""
     ).lower()
 
-    if normalized.startswith(
-        (
-            b"<!doctype html",
-            b"<html",
-            b"<head",
-            b"<body",
-            b"<?xml",
-            b"<error",
-            b"{",
-            b"[",
-            b"#extm3u",
-        )
-    ):
+    content_type = str(
+        item.get("content_type") or ""
+    ).lower()
+
+    return (
+        media == "video"
+        or extension in legacy.VIDEO_EXTENSIONS
+        or content_type.startswith("video/")
+    )
+
+
+# ============================================================
+# Single-connection recovery
+# ============================================================
+
+async def direct_recovery_download(
+    item,
+    dest,
+    progress,
+    download,
+    toolkits,
+):
+    """
+    Download without first issuing a separate probe.
+
+    Uses the repository's existing network checks,
+    single-connection downloader and progress tracking.
+    """
+
+    url = item.get("url")
+
+    if not url:
         raise download.DownloadError(
-            "The server returned a web page, metadata "
-            "or playlist instead of a video."
+            "The refreshed download URL is missing."
         )
 
-    if not shutil.which("ffprobe"):
+    # Preserve existing URL safety checks.
+
+    download._check_url(url)
+
+    headers = download._clean_headers(
+        item.get("headers") or {}
+    )
+
+    size = safe_size(
+        item.get("size")
+    )
+
+    if size and not toolkits.disk_fits(size):
         raise download.DownloadError(
-            "FFprobe is not installed."
+            "Not enough free disk space."
         )
 
-    if not shutil.which("ffmpeg"):
-        raise download.DownloadError(
-            "FFmpeg is not installed."
-        )
+    state = download._State(
+        size,
+        progress,
+    )
 
-    absolute_path = os.path.abspath(path)
+    log.info(
+        "V5 direct recovery | host=%s | size=%d",
+        safe_host(url),
+        size,
+    )
+
+    toolkits.remove_file(dest)
 
     try:
+        async with download._session(
+            limit=2
+        ) as session:
 
-        probe_command = [
-            "ffprobe",
-            "-v",
-            "error",
-            "-protocol_whitelist",
-            "file",
-            "-format_whitelist",
-            VIDEO_FORMATS,
-            "-select_streams",
-            "V:0",
-            "-show_entries",
-            (
-                "stream=width,height,duration,codec_name:"
-                "format=duration"
-            ),
-            "-of",
-            "json",
-            "-i",
-            absolute_path,
-        ]
+            await download._single(
+                session,
+                url,
+                headers,
+                dest,
+                size,
+                False,
+                state,
+            )
 
-        code, output = await run_media_command(
-            probe_command,
-            90,
+    except asyncio.CancelledError:
+        raise
+
+    except download._Blocked as exc:
+        raise download._expired_or_limited(
+            exc.status
+        ) from exc
+
+    except download._BadRequest as exc:
+        raise download.LinkExpired(
+            "DiskWala rejected the refreshed URL "
+            "(HTTP 400)."
+        ) from exc
+
+    except download._Retry as exc:
+        raise download.DownloadError(
+            "The download server is temporarily unavailable."
+        ) from exc
+
+    except download.DownloadError:
+        raise
+
+    except (
+        download.aiohttp.ClientError,
+        asyncio.TimeoutError,
+    ) as exc:
+        raise download._net_error(exc) from exc
+
+    except OSError as exc:
+        raise download.DownloadError(
+            "Unable to save the downloaded file."
+        ) from exc
+
+    if not os.path.isfile(dest):
+        raise download.DownloadError(
+            "The downloaded file was not found."
         )
 
-        if code != 0:
-            raise download.DownloadError(
-                "Downloaded video is invalid or unsupported."
-            )
+    written = os.path.getsize(dest)
 
-        data = json.loads(
-            output.decode(
-                "utf-8",
-                errors="replace",
-            )
+    if written <= 0:
+        raise download.DownloadError(
+            "The downloaded file is empty."
         )
 
-        streams = data.get("streams") or []
+    expected = safe_size(
+        state.total or size
+    )
 
-        if not streams:
-            raise download.DownloadError(
-                "Downloaded file has no video stream."
-            )
-
-        stream = streams[0]
-
-        width = int(
-            stream.get("width") or 0
+    if expected and written != expected:
+        raise download.DownloadError(
+            "The downloaded file is incomplete."
         )
 
-        height = int(
-            stream.get("height") or 0
+    if written != state.done:
+        raise download.DownloadError(
+            "Downloaded byte verification failed."
         )
 
-        duration = 0.0
-
-        for value in (
-            stream.get("duration"),
-            (data.get("format") or {}).get(
-                "duration"
-            ),
-        ):
-            try:
-                number = float(value)
-
-                if (
-                    math.isfinite(number)
-                    and number > 0
-                ):
-                    duration = number
-                    break
-
-            except (
-                TypeError,
-                ValueError,
-                OverflowError,
-            ):
-                continue
-
-        if width <= 0 or height <= 0:
-            raise download.DownloadError(
-                "Invalid video resolution."
-            )
-
-        if duration <= 0:
-            raise download.DownloadError(
-                "Video duration is zero or unavailable."
-            )
-
-        decode_command = [
-            "ffmpeg",
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-protocol_whitelist",
-            "file",
-            "-format_whitelist",
-            VIDEO_FORMATS,
-            "-threads",
-            "2",
-            "-i",
-            absolute_path,
-            "-map",
-            "0:V:0",
-            "-frames:v",
-            "1",
-            "-an",
-            "-sn",
-            "-vf",
-            "scale=64:64",
-            "-pix_fmt",
-            "rgb24",
-            "-f",
-            "rawvideo",
-            "pipe:1",
-        ]
-
-        code, frame = await run_media_command(
-            decode_command,
-            120,
-        )
-
-        if code != 0 or len(frame) < 12288:
-            raise download.DownloadError(
-                "The downloaded video cannot be decoded."
-            )
-
+    if video_expected(item):
         log.info(
-            "VIDEO VALIDATION PASSED | "
-            "size=%d | duration=%.2f | "
-            "resolution=%dx%d | codec=%s",
-            size,
-            duration,
-            width,
-            height,
-            stream.get("codec_name", "unknown"),
+            "V5 validating downloaded video..."
+        )
+
+        await legacy.validate_video(
+            dest,
+            download,
+        )
+
+    state.total = written
+    state.done = written
+
+    await state.report()
+
+    log.info(
+        "V5 recovery download completed | bytes=%d",
+        written,
+    )
+
+    return written
+
+
+# ============================================================
+# Refresh helper
+# ============================================================
+
+async def refresh_item(
+    item,
+    resolver,
+):
+    """
+    Resolve the original DiskWala share URL again.
+    """
+
+    if not is_diskwala(item):
+        return None
+
+    try:
+        fresh = await resolver.refresh_url(
+            item
         )
 
     except asyncio.CancelledError:
         raise
 
-    except asyncio.TimeoutError as exc:
-        raise download.DownloadError(
-            "Video validation timed out."
-        ) from exc
+    except Exception as exc:
+        log.warning(
+            "V5 refresh failed | error=%s",
+            type(exc).__name__,
+        )
 
-    except (
-        ValueError,
-        TypeError,
-        OSError,
-    ) as exc:
-        raise download.DownloadError(
-            "Unable to validate downloaded video."
-        ) from exc
+        return None
+
+    if not isinstance(fresh, dict):
+        return None
+
+    url = fresh.get("url")
+
+    if not valid_url(url, resolver):
+        log.warning(
+            "V5 refresh returned an invalid URL."
+        )
+
+        return None
+
+    old_size = safe_size(
+        item.get("size")
+    )
+
+    new_size = safe_size(
+        fresh.get("size")
+    )
+
+    if (
+        old_size
+        and new_size
+        and old_size != new_size
+    ):
+        log.warning(
+            "V5 rejected refreshed file: size mismatch."
+        )
+
+        return None
+
+    updated = dict(item)
+
+    updated.update(fresh)
+
+    updated["source"] = "diskwala"
+
+    updated["ref"] = dict(
+        item.get("ref") or {}
+    )
+
+    updated["headers"] = dict(
+        fresh.get("headers") or {}
+    )
+
+    updated["url"] = url.strip()
+
+    log.info(
+        "V5 refresh completed | "
+        "host=%s | url_changed=%s | "
+        "headers_changed=%s",
+        safe_host(updated["url"]),
+        item.get("url") != updated["url"],
+        (item.get("headers") or {})
+        != updated["headers"],
+    )
+
+    return updated
 
 
 # ============================================================
-# Install HTTP recovery
+# Install HTTP Recovery V5
 # ============================================================
 
-def install_http_recovery(
+def install_http_recovery_v5(
     download,
     resolver,
     toolkits,
 ):
     if getattr(
         download,
-        "_http_recovery_v4",
+        "_http_recovery_v5",
         False,
     ):
         return
 
-    class HeadersTooLarge(
+    previous_fetch = download.fetch
+
+    previous_check_status = download._check_status
+
+    class DiskwalaNotFound(
         download.DownloadError
     ):
         pass
 
-    class FileNotFoundHTTP(
+    class DiskwalaHeadersTooLarge(
         download.DownloadError
     ):
         pass
 
-    original_check_status = download._check_status
-
-    original_fetch = download.fetch
-
-    original_build_item = resolver._build_item
-
-    # Preserve existing retry codes.
-
-    download.RETRY_STATUSES.update(
-        HTTP_RETRY_CODES
-    )
-
     # --------------------------------------------------------
-    # Improved status handling
-    # --------------------------------------------------------
-
-    def improved_check_status(
-        response,
-        ranged=False,
-    ):
-        status = response.status
-
-        if status == 431:
-            log.warning(
-                "HTTP 431 detected | ranged=%s",
-                ranged,
-            )
-
-            raise HeadersTooLarge(
-                "Download server rejected oversized "
-                "request headers (HTTP 431)."
-            )
-
-        if status == 404:
-            log.warning(
-                "HTTP 404 detected | ranged=%s",
-                ranged,
-            )
-
-            if ranged:
-                raise download._NoRange()
-
-            raise FileNotFoundHTTP(
-                "The requested file was not found "
-                "(HTTP 404)."
-            )
-
-        if status == 520 and ranged:
-            log.warning(
-                "HTTP 520 Range request rejected. "
-                "Switching to normal GET."
-            )
-
-            raise download._NoRange()
-
-        if status in HTTP_RETRY_CODES:
-            log.warning(
-                "Upstream server returned HTTP %d.",
-                status,
-            )
-
-        return original_check_status(
-            response,
-            ranged=ranged,
-        )
-
-    download._check_status = improved_check_status
-
-    # --------------------------------------------------------
-    # Improved URL selection
+    # URL selector
     # --------------------------------------------------------
 
     def improved_find_url(payload):
-        return find_best_download_url(
+        return find_download_url(
             payload,
             resolver,
         )
@@ -870,74 +563,119 @@ def install_http_recovery(
     resolver._find_url = improved_find_url
 
     # --------------------------------------------------------
-    # Improved browser cookie handling
+    # Context-specific status handling
     # --------------------------------------------------------
 
-    def improved_build_item(
-        share_url,
-        payload,
-        direct_url,
-        response_headers=None,
-        cookies=None,
+    from contextvars import ContextVar
+
+    recovery_active = ContextVar(
+        "diskwala_v5_recovery_active",
+        default=False,
+    )
+
+    def check_status(
+        response,
+        ranged=False,
     ):
-        filtered = filter_download_cookies(
-            cookies,
-            direct_url,
+        if recovery_active.get():
+            if response.status == 404:
+                raise DiskwalaNotFound(
+                    "DiskWala returned HTTP 404."
+                )
+
+            if response.status == 431:
+                raise DiskwalaHeadersTooLarge(
+                    "DiskWala rejected request headers."
+                )
+
+        return previous_check_status(
+            response,
+            ranged=ranged,
         )
 
-        if not isinstance(payload, dict):
-            payload = {}
+    download._check_status = check_status
 
-        item = original_build_item(
-            share_url=share_url,
-            payload=payload,
-            direct_url=direct_url,
-            response_headers={},
-            cookies=filtered,
-        )
+    # --------------------------------------------------------
+    # Recovery download with reduced-header support
+    # --------------------------------------------------------
 
-        headers = dict(
+    async def recovery_fetch(
+        item,
+        dest,
+        progress,
+    ):
+        original_headers = dict(
             item.get("headers") or {}
         )
 
-        share_origin = origin_only(
-            share_url
+        profiles = [
+            original_headers,
+        ]
+
+        reduced = legacy.reduced_headers(
+            original_headers,
+            keep_cookies=True,
         )
 
-        download_origin = origin_only(
-            direct_url
+        if reduced not in profiles:
+            profiles.append(reduced)
+
+        without_cookies = legacy.reduced_headers(
+            original_headers,
+            keep_cookies=False,
         )
 
-        if share_origin:
-            headers["Origin"] = share_origin
+        if without_cookies not in profiles:
+            profiles.append(without_cookies)
 
-            # Do not send private share tokens to
-            # unrelated download origins.
+        token = recovery_active.set(True)
 
-            if (
-                share_origin != download_origin
-                or len(str(share_url)) > 1024
+        try:
+            for index, headers in enumerate(
+                profiles,
+                start=1,
             ):
-                headers["Referer"] = (
-                    share_origin + "/"
+                current = dict(item)
+
+                current["headers"] = dict(
+                    headers
                 )
 
-        item["headers"] = headers
+                try:
+                    log.info(
+                        "V5 recovery header profile=%d | "
+                        "header_bytes=%d",
+                        index,
+                        legacy.header_size(headers),
+                    )
 
-        log.info(
-            "Cookie filtering | browser=%d | "
-            "applicable=%d | header_bytes=%d",
-            len(cookies or []),
-            len(filtered),
-            header_size(headers),
-        )
+                    return await direct_recovery_download(
+                        current,
+                        dest,
+                        progress,
+                        download,
+                        toolkits,
+                    )
 
-        return item
+                except DiskwalaHeadersTooLarge:
+                    toolkits.remove_file(dest)
 
-    resolver._build_item = improved_build_item
+                    log.warning(
+                        "V5 HTTP 431 | reducing headers."
+                    )
+
+                    continue
+
+            raise download.DownloadError(
+                "DiskWala continues to reject request "
+                "headers (HTTP 431)."
+            )
+
+        finally:
+            recovery_active.reset(token)
 
     # --------------------------------------------------------
-    # HTTP 431 and 404 download recovery
+    # Main V5 fetch function
     # --------------------------------------------------------
 
     async def improved_fetch(
@@ -951,167 +689,153 @@ def install_http_recovery(
                 "Invalid download information."
             )
 
+        # Preserve the normal downloader for non-DiskWala URLs.
+
+        if not is_diskwala(item):
+            return await previous_fetch(
+                item,
+                dest,
+                connections,
+                progress,
+            )
+
         current = dict(item)
 
-        source = str(
-            current.get("source") or "direct"
-        ).lower()
+        attempted = set()
 
-        original_headers = dict(
-            current.get("headers") or {}
-        )
+        # First attempt: existing V4 downloader.
 
-        reference = current.get("ref") or {}
+        try:
+            log.info(
+                "V5 initial DiskWala download | host=%s",
+                safe_host(current.get("url")),
+            )
 
-        can_refresh = (
-            source == "diskwala"
-            and isinstance(reference, dict)
-            and bool(reference.get("share"))
-        )
-
-        profiles = [
-            (
-                "normal",
-                original_headers,
+            return await previous_fetch(
+                current,
+                dest,
                 connections,
-            ),
-        ]
-
-        if source == "diskwala":
-
-            smaller = reduced_headers(
-                original_headers,
-                keep_cookies=True,
+                progress,
             )
 
-            if smaller != original_headers:
-                profiles.append(
-                    (
-                        "reduced",
-                        smaller,
-                        1,
-                    )
-                )
+        except asyncio.CancelledError:
+            raise
 
-            without_cookies = reduced_headers(
-                original_headers,
-                keep_cookies=False,
+        except download.LinkExpired:
+            log.warning(
+                "V5 initial URL expired or rejected. "
+                "Starting automatic recovery."
             )
 
-            if without_cookies != profiles[-1][1]:
-                profiles.append(
-                    (
-                        "without-cookies",
-                        without_cookies,
-                        1,
-                    )
+            toolkits.remove_file(dest)
+
+        # Try the original URL once without a separate probe.
+
+        fingerprint = request_fingerprint(
+            current
+        )
+
+        attempted.add(fingerprint)
+
+        try:
+            log.info(
+                "V5 trying direct GET without probe."
+            )
+
+            written = await recovery_fetch(
+                current,
+                dest,
+                progress,
+            )
+
+            item.update(current)
+
+            return written
+
+        except asyncio.CancelledError:
+            raise
+
+        except (
+            DiskwalaNotFound,
+            download.LinkExpired,
+        ) as exc:
+            log.warning(
+                "V5 direct recovery rejected | error=%s",
+                type(exc).__name__,
+            )
+
+            toolkits.remove_file(dest)
+
+        # Automatically refresh the original share link.
+
+        for attempt in range(
+            1,
+            MAX_REFRESH_ATTEMPTS + 1,
+        ):
+            delay = REFRESH_DELAYS[
+                min(
+                    attempt - 1,
+                    len(REFRESH_DELAYS) - 1,
                 )
-
-            minimal = {
-                "Accept": "*/*",
-                "Accept-Encoding": "identity",
-            }
-
-            # Retain authentication if explicitly supplied.
-
-            for key, value in original_headers.items():
-                if key.lower() in {
-                    "authorization",
-                    "x-api-key",
-                }:
-                    minimal[key] = value
-
-            if minimal != profiles[-1][1]:
-                profiles.append(
-                    (
-                        "minimal",
-                        minimal,
-                        1,
-                    )
-                )
-
-        last_431 = None
-
-        for index, profile in enumerate(profiles):
-
-            profile_name, headers, count = profile
-
-            current["headers"] = dict(headers)
+            ]
 
             log.info(
-                "Download profile=%s | "
-                "connections=%s | header_bytes=%s",
-                profile_name,
-                count,
-                header_size(headers),
+                "V5 refreshing DiskWala URL | "
+                "attempt=%d/%d | delay=%ds",
+                attempt,
+                MAX_REFRESH_ATTEMPTS,
+                delay,
             )
 
+            await asyncio.sleep(delay)
+
+            fresh = await refresh_item(
+                current,
+                resolver,
+            )
+
+            if not fresh:
+                log.warning(
+                    "V5 refresh did not return a usable URL."
+                )
+
+                continue
+
+            fingerprint = request_fingerprint(
+                fresh
+            )
+
+            if fingerprint in attempted:
+                log.warning(
+                    "V5 resolver returned a previously "
+                    "failed URL and header combination."
+                )
+
+                current = fresh
+
+                continue
+
+            attempted.add(fingerprint)
+
+            current = fresh
+
+            toolkits.remove_file(dest)
+
             try:
-                if index > 0:
-                    toolkits.remove_file(dest)
-
-                    await asyncio.sleep(1)
-
-                written = await original_fetch(
+                written = await recovery_fetch(
                     current,
                     dest,
-                    count,
                     progress,
                 )
 
-                if not os.path.isfile(dest):
-                    raise download.DownloadError(
-                        "Downloaded file was not found."
-                    )
+                # Keep refreshed metadata for Telegram upload.
 
-                actual_size = os.path.getsize(dest)
-
-                if actual_size <= 0:
-                    raise download.DownloadError(
-                        "Downloaded file is empty."
-                    )
-
-                if actual_size != written:
-                    raise download.DownloadError(
-                        "Downloaded file size verification "
-                        "failed."
-                    )
-
-                name = str(
-                    current.get("name") or ""
-                )
-
-                extension = Path(name).suffix.lower()
-
-                media = str(
-                    current.get("media") or ""
-                ).lower()
-
-                content_type = str(
-                    current.get("content_type") or ""
-                ).lower()
-
-                video_expected = (
-                    media == "video"
-                    or extension in VIDEO_EXTENSIONS
-                    or content_type.startswith("video/")
-                )
-
-                if video_expected:
-
-                    log.info(
-                        "Validating downloaded video..."
-                    )
-
-                    await validate_video(
-                        dest,
-                        download,
-                    )
+                item.update(current)
 
                 log.info(
-                    "Download completed | "
-                    "profile=%s | bytes=%d",
-                    profile_name,
+                    "V5 download recovered successfully | "
+                    "attempt=%d | bytes=%d",
+                    attempt,
                     written,
                 )
 
@@ -1120,395 +844,126 @@ def install_http_recovery(
             except asyncio.CancelledError:
                 raise
 
-            except HeadersTooLarge as exc:
-
-                last_431 = exc
-
+            except (
+                DiskwalaNotFound,
+                download.LinkExpired,
+            ) as exc:
                 log.warning(
-                    "HTTP 431 | profile=%s | "
-                    "trying smaller headers",
-                    profile_name,
+                    "V5 refreshed URL rejected | "
+                    "attempt=%d | error=%s",
+                    attempt,
+                    type(exc).__name__,
                 )
 
                 toolkits.remove_file(dest)
 
                 continue
 
-            except FileNotFoundHTTP as exc:
+        toolkits.remove_file(dest)
 
-                toolkits.remove_file(dest)
-
-                if can_refresh:
-
-                    log.warning(
-                        "HTTP 404 on DiskWala URL. "
-                        "Requesting a fresh download URL."
-                    )
-
-                    # Existing uploader catches LinkExpired
-                    # and refreshes the original share link once.
-
-                    raise download.LinkExpired(
-                        "The DiskWala download URL returned "
-                        "HTTP 404. A fresh link is required."
-                    ) from exc
-
-                raise download.DownloadError(
-                    "The requested file was not found "
-                    "(HTTP 404). Please check the link."
-                ) from exc
-
-            except download.LinkExpired:
-                raise
-
-        if last_431 is not None:
-            raise download.DownloadError(
-                "The download server still rejected the "
-                "request headers (HTTP 431), even after "
-                "reducing them. Please send a fresh "
-                "DiskWala share link."
-            ) from last_431
+        # Use DownloadError rather than LinkExpired here.
+        # This prevents another redundant uploader refresh.
 
         raise download.DownloadError(
-            "Unable to download the requested file."
+            "❌ DiskWala download failed.\n\n"
+            "The download server did not provide a "
+            "working file URL after automatic recovery.\n\n"
+            "Possible reasons:\n"
+            "• The file was removed.\n"
+            "• The share link expired.\n"
+            "• DiskWala returned an invalid download URL.\n"
+            "• The file is temporarily unavailable.\n\n"
+            "Please check the original share link "
+            "in your browser and try again."
         )
 
     download.fetch = improved_fetch
 
-    # --------------------------------------------------------
-    # Safe URL refresh
-    # --------------------------------------------------------
+    download._http_recovery_v5 = True
 
-    original_refresh = resolver.refresh_url
-
-    async def improved_refresh(item):
-
-        log.info(
-            "Resolving original DiskWala share link again..."
-        )
-
-        fresh = await original_refresh(item)
-
-        if not fresh or not fresh.get("url"):
-
-            log.warning(
-                "DiskWala URL refresh failed."
-            )
-
-            return None
-
-        old_url = item.get("url")
-        new_url = fresh.get("url")
-
-        old_headers = item.get("headers") or {}
-        new_headers = fresh.get("headers") or {}
-
-        old_size = int(
-            item.get("size") or 0
-        )
-
-        new_size = int(
-            fresh.get("size") or 0
-        )
-
-        if (
-            old_size > 0
-            and new_size > 0
-            and old_size != new_size
-        ):
-            log.warning(
-                "Refreshed URL returned a different "
-                "file size. Refusing mismatched file."
-            )
-
-            return None
-
-        log.info(
-            "DiskWala refresh completed | "
-            "url_changed=%s | headers_changed=%s",
-            old_url != new_url,
-            old_headers != new_headers,
-        )
-
-        return fresh
-
-    resolver.refresh_url = improved_refresh
-
-    download._http_recovery_v4 = True
-
-    log.info(
-        "=" * 55
-    )
+    log.info("=" * 60)
 
     log.info(
         "DiskwalaV1 HTTP Recovery V%s initialized",
-        HTTP_RECOVERY_VERSION,
+        VERSION,
     )
-
-    log.info("HTTP 431 reduced-header recovery enabled.")
-    log.info("HTTP 404 URL refresh enabled.")
-    log.info("HTTP 520-524 retry support enabled.")
-    log.info("Domain-specific cookie filtering enabled.")
-    log.info("Download URL prioritization enabled.")
-    log.info("Video validation enabled.")
 
     log.info(
-        "=" * 55
+        "Automatic URL refresh enabled."
     )
+
+    log.info(
+        "Maximum refresh attempts: %d",
+        MAX_REFRESH_ATTEMPTS,
+    )
+
+    log.info(
+        "Failed URL tracking enabled."
+    )
+
+    log.info(
+        "Single-connection recovery enabled."
+    )
+
+    log.info(
+        "Download URL prioritization enabled."
+    )
+
+    log.info(
+        "Existing V4 validation preserved."
+    )
+
+    log.info("=" * 60)
 
 
 # ============================================================
-# Startup
+# Preserve original startup
+# ============================================================
+
+original_install = legacy.install_http_recovery
+
+
+def install_all_recovery(
+    download,
+    resolver,
+    toolkits,
+):
+    # Install existing V4 functionality first.
+
+    original_install(
+        download,
+        resolver,
+        toolkits,
+    )
+
+    # Add V5 recovery improvements.
+
+    install_http_recovery_v5(
+        download,
+        resolver,
+        toolkits,
+    )
+
+
+legacy.install_http_recovery = (
+    install_all_recovery
+)
+
+
+# ============================================================
+# Main entry point
 # ============================================================
 
 async def main():
+    await legacy.main()
 
-    from core import config
-
-    logging.basicConfig(
-        level=getattr(
-            logging,
-            config.LOG_LEVEL,
-            logging.INFO,
-        ),
-        format=(
-            "%(asctime)s %(levelname)s "
-            "%(name)s: %(message)s"
-        ),
-    )
-
-    logging.getLogger(
-        "pyrogram"
-    ).setLevel(logging.WARNING)
-
-    logging.getLogger(
-        "asyncio"
-    ).setLevel(logging.WARNING)
-
-    from core import client as core_client
-    from core import dbmain
-
-    from handlers import (
-        callback,
-        toolkits,
-        uploader,
-        download,
-        resolver,
-    )
-
-    # Install recovery before accepting jobs.
-
-    install_http_recovery(
-        download,
-        resolver,
-        toolkits,
-    )
-
-    stop = asyncio.Event()
-
-    def request_stop(*_):
-        stop.set()
-
-    for sig in (
-        signal.SIGINT,
-        signal.SIGTERM,
-    ):
-        try:
-            loop.add_signal_handler(
-                sig,
-                request_stop,
-            )
-
-        except NotImplementedError:
-            signal.signal(
-                sig,
-                lambda *_: loop.call_soon_threadsafe(
-                    stop.set
-                ),
-            )
-
-    started = {
-        "web": False,
-        "db": False,
-        "bot": False,
-    }
-
-    try:
-        # Start health-check server.
-
-        await toolkits.start_web(
-            config.PORT
-        )
-
-        started["web"] = True
-
-        log.info(
-            "Health-check server started."
-        )
-
-        # Clean old temporary downloads.
-
-        toolkits.clean_temp_dir()
-
-        # Connect MongoDB.
-
-        await dbmain.connect()
-
-        started["db"] = True
-
-        log.info(
-            "MongoDB connected."
-        )
-
-        # Register Telegram handlers.
-
-        callback.register(
-            core_client.bot
-        )
-
-        uploader.register(
-            core_client.bot
-        )
-
-        # Start Telegram bot.
-
-        await core_client.bot.start()
-
-        started["bot"] = True
-
-        me = await core_client.bot.get_me()
-
-        log.info(
-            "Bot started as @%s",
-            me.username,
-        )
-
-        # Start optional Premium account.
-
-        try:
-            if await core_client.start_user():
-
-                log.info(
-                    "User client started (Premium: %s)",
-                    core_client.state.get(
-                        "premium"
-                    ),
-                )
-
-        except Exception as exc:
-
-            log.warning(
-                "User client did not start: %s",
-                type(exc).__name__,
-            )
-
-        log.info(
-            "DiskwalaV1 is ready to receive links."
-        )
-
-        await stop.wait()
-
-        log.info(
-            "Stopping bot..."
-        )
-
-    finally:
-
-        await shutdown(
-            started,
-            core_client,
-            dbmain,
-            toolkits,
-            uploader,
-        )
-
-
-# ============================================================
-# Graceful shutdown
-# ============================================================
-
-async def shutdown(
-    started,
-    core_client,
-    dbmain,
-    toolkits,
-    uploader,
-):
-
-    async def step(label, coroutine):
-
-        try:
-            await coroutine
-
-        except Exception as exc:
-
-            log.warning(
-                "Shutdown step '%s' failed: %s",
-                label,
-                type(exc).__name__,
-            )
-
-    await step(
-        "jobs",
-        uploader.cancel_all(),
-    )
-
-    await step(
-        "user client",
-        core_client.stop_user(),
-    )
-
-    if started["bot"]:
-
-        await step(
-            "bot",
-            core_client.bot.stop(),
-        )
-
-    if started["db"]:
-
-        try:
-            dbmain.close()
-
-        except Exception as exc:
-
-            log.warning(
-                "Database shutdown failed: %s",
-                type(exc).__name__,
-            )
-
-    if started["web"]:
-
-        await step(
-            "web server",
-            toolkits.stop_web(),
-        )
-
-    try:
-        toolkits.clean_temp_dir()
-
-    except Exception as exc:
-
-        log.warning(
-            "Temporary cleanup failed: %s",
-            type(exc).__name__,
-        )
-
-    log.info(
-        "Bot stopped successfully."
-    )
-
-
-# ============================================================
-# Entry point
-# ============================================================
 
 if __name__ == "__main__":
 
     exit_code = 0
 
     try:
-        loop.run_until_complete(
+        legacy.loop.run_until_complete(
             main()
         )
 
@@ -1519,16 +974,16 @@ if __name__ == "__main__":
         raise
 
     except Exception:
-
         logging.getLogger(
-            "bot"
+            "diskwala"
         ).exception(
-            "The bot stopped because of an error."
+            "DiskwalaV1 stopped because of an error."
         )
 
         exit_code = 1
 
     finally:
-        loop.close()
+        if not legacy.loop.is_closed():
+            legacy.loop.close()
 
     sys.exit(exit_code)
