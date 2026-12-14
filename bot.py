@@ -1590,12 +1590,343 @@ def install_http_recovery(
     # Main recovery download function
     # --------------------------------------------------------
 
+    # ========================================================
+    # DISKWALA RECOVERY ENGINE V10
+    # ========================================================
+
+    def v10_error_code(exc):
+        """
+        Extract a safe error category without exposing
+        signed URLs, cookies or authentication data.
+        """
+
+        import re
+
+        if isinstance(exc, FileNotFoundHTTP):
+            return "HTTP_404"
+
+        if isinstance(exc, download._BadRequest):
+            return "HTTP_400"
+
+        if isinstance(exc, HeadersTooLarge):
+            return "HTTP_431"
+
+        current_error = exc
+        visited = set()
+
+        while (
+            current_error is not None
+            and id(current_error) not in visited
+        ):
+            visited.add(id(current_error))
+
+            status = getattr(
+                current_error,
+                "status",
+                None,
+            )
+
+            if (
+                isinstance(status, int)
+                and 100 <= status <= 599
+            ):
+                return f"HTTP_{status}"
+
+            message = str(current_error).lower()
+
+            if (
+                "file size" in message
+                or "size mismatch" in message
+                or "size conflict" in message
+                or "byte count" in message
+            ):
+                return "SIZE_MISMATCH"
+
+            if (
+                "incomplete" in message
+                or "truncated" in message
+            ):
+                return "INCOMPLETE_FILE"
+
+            if (
+                "empty file" in message
+                or "file is empty" in message
+            ):
+                return "EMPTY_FILE"
+
+            match = re.search(
+                r"\bhttp\s*[:(=-]?\s*(\d{3})\b",
+                message,
+            )
+
+            if match:
+                return "HTTP_" + match.group(1)
+
+            if (
+                "disk space" in message
+                or "disk is full" in message
+            ):
+                return "NO_DISK_SPACE"
+
+            if (
+                "rate limit" in message
+                or "too many requests" in message
+            ):
+                return "HTTP_429"
+
+            if (
+                "web page" in message
+                or "error page" in message
+                or "html" in message
+            ):
+                return "HTML_RESPONSE"
+
+            if (
+                "invalid video" in message
+                or "video validation" in message
+                or "video stream" in message
+            ):
+                return "INVALID_VIDEO"
+
+            if (
+                isinstance(current_error, TimeoutError)
+                or "timed out" in message
+                or "timeout" in message
+            ):
+                return "TIMEOUT"
+
+            current_error = (
+                current_error.__cause__
+                or current_error.__context__
+            )
+
+        if isinstance(exc, download.LinkExpired):
+            return "LINK_REJECTED"
+
+        return "DOWNLOAD_FAILED"
+
+
+    def v10_error_message(code):
+        """
+        Friendly Telegram error messages.
+
+        Do not include an error emoji here.
+        The Telegram uploader adds it automatically.
+        """
+
+        messages = {
+            "HTTP_204": (
+                "DiskWala returned no file data "
+                "(HTTP 204)."
+            ),
+
+            "HTTP_205": (
+                "DiskWala returned an empty response "
+                "(HTTP 205)."
+            ),
+
+            "HTTP_400": (
+                "The download server rejected the "
+                "file request (HTTP 400)."
+            ),
+
+            "HTTP_401": (
+                "This file requires authentication "
+                "(HTTP 401)."
+            ),
+
+            "HTTP_403": (
+                "Access to the requested file was "
+                "denied (HTTP 403). Please check "
+                "the original share permissions."
+            ),
+
+            "HTTP_404": (
+                "The download server could not find "
+                "the requested file (HTTP 404)."
+            ),
+
+            "HTTP_408": (
+                "The file server timed out "
+                "(HTTP 408). Please try again."
+            ),
+
+            "HTTP_410": (
+                "This file is no longer available "
+                "(HTTP 410)."
+            ),
+
+            "HTTP_416": (
+                "The download server rejected the "
+                "requested file range (HTTP 416)."
+            ),
+
+            "HTTP_429": (
+                "DiskWala is temporarily limiting "
+                "downloads (HTTP 429). Please wait "
+                "before trying again."
+            ),
+
+            "HTTP_431": (
+                "The download server rejected "
+                "the request headers (HTTP 431)."
+            ),
+
+            "HTTP_500": (
+                "DiskWala returned an internal "
+                "server error (HTTP 500)."
+            ),
+
+            "HTTP_502": (
+                "The download gateway is "
+                "unavailable (HTTP 502)."
+            ),
+
+            "HTTP_503": (
+                "The download server is temporarily "
+                "unavailable (HTTP 503)."
+            ),
+
+            "HTTP_504": (
+                "The download gateway timed out "
+                "(HTTP 504)."
+            ),
+
+            "HTTP_520": (
+                "The download server returned "
+                "an upstream error (HTTP 520)."
+            ),
+
+            "HTTP_521": (
+                "The download server is offline "
+                "(HTTP 521)."
+            ),
+
+            "HTTP_522": (
+                "The connection to the download "
+                "server timed out (HTTP 522)."
+            ),
+
+            "HTTP_523": (
+                "The download server could not "
+                "be reached (HTTP 523)."
+            ),
+
+            "HTTP_524": (
+                "The upstream server took too "
+                "long to respond (HTTP 524)."
+            ),
+
+            "SIZE_MISMATCH": (
+                "The downloaded file size does "
+                "not match the original file. "
+                "The incorrect file was not uploaded."
+            ),
+
+            "INCOMPLETE_FILE": (
+                "The server stopped sending data "
+                "before the download completed."
+            ),
+
+            "EMPTY_FILE": (
+                "The download server returned "
+                "an empty file."
+            ),
+
+            "HTML_RESPONSE": (
+                "The server returned a web page "
+                "instead of a downloadable file."
+            ),
+
+            "INVALID_VIDEO": (
+                "The downloaded file did not pass "
+                "video validation."
+            ),
+
+            "NO_DISK_SPACE": (
+                "The bot server does not have "
+                "enough free disk space."
+            ),
+
+            "TIMEOUT": (
+                "The download server took too "
+                "long to respond."
+            ),
+
+            "REFRESH_TIMEOUT": (
+                "DiskWala link refresh timed out."
+            ),
+
+            "REFRESH_FAILED": (
+                "DiskWala did not provide valid "
+                "refreshed file information."
+            ),
+
+            "MISSING_SHARE": (
+                "The original DiskWala share link "
+                "is missing. Please send it again."
+            ),
+
+            "LINK_REJECTED": (
+                "DiskWala rejected the temporary "
+                "download link."
+            ),
+
+            "DOWNLOAD_FAILED": (
+                "The file download could not "
+                "be completed."
+            ),
+        }
+
+        if code in messages:
+            return messages[code]
+
+        if code.startswith("HTTP_"):
+            return (
+                "The file server returned HTTP "
+                + code.split("_", 1)[1]
+                + "."
+            )
+
+        return "The download could not be completed."
+
+
+    def v10_setting(
+        name,
+        default,
+        minimum,
+        maximum,
+    ):
+        try:
+            value = int(
+                os.getenv(
+                    name,
+                    str(default),
+                )
+            )
+
+        except (ValueError, TypeError):
+            value = default
+
+        return max(
+            minimum,
+            min(maximum, value),
+        )
+
+
     async def improved_fetch(
         item,
         dest,
         connections=8,
         progress=None,
     ):
+        """
+        DiskWala Recovery V10.
+
+        Uses existing protected download methods,
+        verification and URL refresh functions.
+        """
+
         if not isinstance(item, dict):
             raise download.DownloadError(
                 "Invalid download information."
@@ -1603,12 +1934,13 @@ def install_http_recovery(
 
         if not item.get("url"):
             raise download.DownloadError(
-                "The download URL is missing."
+                "The resolver did not return "
+                "a download URL."
             )
 
         current = dict(item)
 
-        # Preserve normal direct downloads.
+        # Preserve normal non-DiskWala downloads.
 
         if not is_diskwala(current):
             return await fetch_with_profiles(
@@ -1619,217 +1951,549 @@ def install_http_recovery(
                 direct=False,
             )
 
-        attempted = set()
-
-        original_fingerprint = request_fingerprint(
-            current
+        refresh_limit = v10_setting(
+            "DW_RECOVERY_ATTEMPTS",
+            1,
+            1,
+            2,
         )
 
-        attempted.add(original_fingerprint)
-
-        recoverable_errors = (
-            FileNotFoundHTTP,
-            download.LinkExpired,
-            download._BadRequest,
+        refresh_timeout = v10_setting(
+            "DW_RECOVERY_TIMEOUT",
+            25,
+            10,
+            60,
         )
 
-        # ----------------------------------------------------
-        # Attempt 1: Existing parallel download engine.
-        # ----------------------------------------------------
+        maximum_connections = v10_setting(
+            "DW_DOWNLOAD_CONNECTIONS",
+            16,
+            1,
+            16,
+        )
 
         try:
-            log.info(
-                "Starting DiskWala download | "
-                "host=%s connections=%s",
-                safe_host(current.get("url")),
-                connections,
+            connections = max(
+                1,
+                min(
+                    int(connections),
+                    maximum_connections,
+                ),
             )
 
-            written = await fetch_with_profiles(
-                current,
-                dest,
-                connections,
-                progress,
-                direct=False,
+        except (ValueError, TypeError):
+            connections = min(
+                8,
+                maximum_connections,
             )
 
-            item.update(current)
+        history = []
 
-            return written
+        original_size = safe_size(
+            current.get("size")
+        )
 
-        except asyncio.CancelledError:
-            raise
+        original_name = current.get("name")
 
-        except recoverable_errors as exc:
-            log.warning(
-                "Initial download rejected | error=%s",
-                type(exc).__name__,
+        started = time.monotonic()
+
+        log.info("=" * 60)
+
+        log.info(
+            "V10 DOWNLOAD START | "
+            "host=%s expected=%d connections=%d",
+            safe_host(current.get("url")),
+            original_size,
+            connections,
+        )
+
+        log.info("=" * 60)
+
+        def fail(code):
+            toolkits.remove_file(dest)
+
+            log.error(
+                "V10 DOWNLOAD FAILED | "
+                "code=%s history=%s seconds=%.2f",
+                code,
+                ",".join(history),
+                time.monotonic() - started,
             )
+
+            raise download.DownloadError(
+                v10_error_message(code)
+                + "\n\nError code: "
+                + code
+            )
+
+
+        async def attempt(
+            candidate,
+            stage,
+            direct=False,
+        ):
+            """
+            Execute one verified download attempt.
+            """
+
+            if not isinstance(candidate, dict):
+                history.append(
+                    "REFRESH_FAILED"
+                )
+                return None
+
+            url = candidate.get("url")
+
+            if not url:
+                history.append(
+                    "REFRESH_FAILED"
+                )
+                return None
+
+            # Preserve existing URL safety checks.
+
+            download._check_url(url)
 
             toolkits.remove_file(dest)
 
-        # ----------------------------------------------------
-        # Attempt 2: Original URL without a separate probe.
-        # ----------------------------------------------------
+            attempt_started = time.monotonic()
 
-        try:
-            log.info(
-                "Trying single-connection recovery "
-                "without a separate probe."
+            count = (
+                1 if direct else connections
             )
 
-            written = await fetch_with_profiles(
+            log.info(
+                "V10 ATTEMPT | "
+                "stage=%s host=%s "
+                "connections=%d direct=%s "
+                "expected=%d",
+                stage,
+                safe_host(url),
+                count,
+                direct,
+                safe_size(candidate.get("size")),
+            )
+
+            try:
+                written = await fetch_with_profiles(
+                    candidate,
+                    dest,
+                    count,
+                    progress,
+                    direct=direct,
+                )
+
+                if not os.path.isfile(dest):
+                    raise download.DownloadError(
+                        "The downloaded file "
+                        "does not exist."
+                    )
+
+                actual = os.path.getsize(dest)
+
+                if actual <= 0:
+                    raise download.DownloadError(
+                        "The downloaded file is empty."
+                    )
+
+                if actual != written:
+                    raise download.DownloadError(
+                        "Downloaded byte count "
+                        "verification failed."
+                    )
+
+                if (
+                    original_size
+                    and original_size != actual
+                ):
+                    log.warning(
+                        "V10 SIZE CONFLICT | "
+                        "expected=%d actual=%d",
+                        original_size,
+                        actual,
+                    )
+
+                    raise download.DownloadError(
+                        "The downloaded file size "
+                        "does not match the original."
+                    )
+
+                elapsed = max(
+                    0.001,
+                    time.monotonic()
+                    - attempt_started,
+                )
+
+                speed = (
+                    actual
+                    / 1024
+                    / 1024
+                    / elapsed
+                )
+
+                item.update(candidate)
+
+                log.info(
+                    "V10 DOWNLOAD SUCCESS | "
+                    "stage=%s bytes=%d "
+                    "seconds=%.2f "
+                    "speed=%.2f MiB/s",
+                    stage,
+                    actual,
+                    elapsed,
+                    speed,
+                )
+
+                return actual
+
+            except asyncio.CancelledError:
+                toolkits.remove_file(dest)
+
+                log.info(
+                    "V10 DOWNLOAD CANCELLED"
+                )
+
+                raise
+
+            except (
+                FileNotFoundHTTP,
+                download.LinkExpired,
+                download._BadRequest,
+                download.DownloadError,
+                asyncio.TimeoutError,
+            ) as exc:
+                toolkits.remove_file(dest)
+
+                code = v10_error_code(exc)
+
+                history.append(code)
+
+                log.warning(
+                    "V10 ATTEMPT FAILED | "
+                    "stage=%s code=%s "
+                    "exception=%s seconds=%.2f",
+                    stage,
+                    code,
+                    type(exc).__name__,
+                    time.monotonic()
+                    - attempt_started,
+                )
+
+                # Do not repeatedly retry permission,
+                # rate-limit or local disk errors.
+
+                if code in {
+                    "HTTP_401",
+                    "HTTP_403",
+                    "HTTP_410",
+                    "HTTP_429",
+                    "NO_DISK_SPACE",
+                    "INVALID_VIDEO",
+                }:
+                    fail(code)
+
+                # Preserve unexpected downloader errors
+                # rather than hiding them.
+
+                if code == "DOWNLOAD_FAILED":
+                    raise
+
+                return None
+
+
+        # ====================================================
+        # STAGE 1 - Normal optimized download
+        # ====================================================
+
+        result = await attempt(
+            current,
+            stage="initial",
+            direct=False,
+        )
+
+        if result is not None:
+            return result
+
+
+        # ====================================================
+        # STAGE 2 - Single-connection fallback
+        # ====================================================
+
+        last_code = (
+            history[-1]
+            if history
+            else "DOWNLOAD_FAILED"
+        )
+
+        # Do not repeat a request with known incorrect
+        # size information without refreshing metadata.
+
+        if last_code not in {
+            "SIZE_MISMATCH",
+            "HTTP_404",
+            "HTTP_400",
+            "HTML_RESPONSE",
+        }:
+            log.info(
+                "V10 SINGLE CONNECTION FALLBACK"
+            )
+
+            result = await attempt(
                 current,
-                dest,
-                1,
-                progress,
+                stage="single",
                 direct=True,
             )
 
-            item.update(current)
+            if result is not None:
+                return result
 
-            return written
 
-        except asyncio.CancelledError:
-            raise
+        # ====================================================
+        # STAGE 3 - Fresh share URL resolution
+        # ====================================================
 
-        except recoverable_errors as exc:
-            log.warning(
-                "Single-connection recovery failed | "
-                "error=%s",
-                type(exc).__name__,
-            )
+        reference = current.get("ref") or {}
 
-            toolkits.remove_file(dest)
-
-        # ----------------------------------------------------
-        # Fresh link recovery
-        # ----------------------------------------------------
-
-        for attempt in range(
-            1,
-            MAX_REFRESH_ATTEMPTS + 1,
+        if (
+            not isinstance(reference, dict)
+            or not reference.get("share")
         ):
-            delay = REFRESH_DELAYS[
-                min(
-                    attempt - 1,
-                    len(REFRESH_DELAYS) - 1,
-                )
-            ]
+            fail("MISSING_SHARE")
+
+        same_request_retried = False
+
+        for attempt_number in range(
+            1,
+            refresh_limit + 1,
+        ):
+            await asyncio.sleep(
+                min(attempt_number, 2)
+            )
 
             log.info(
-                "Refreshing DiskWala URL | "
-                "attempt=%d/%d delay=%ds",
-                attempt,
-                MAX_REFRESH_ATTEMPTS,
-                delay,
+                "V10 REFRESH START | "
+                "attempt=%d/%d",
+                attempt_number,
+                refresh_limit,
             )
 
-            await asyncio.sleep(delay)
-
-            fresh = await refresh_diskwala_item(
-                current,
-                resolver,
-                download,
+            previous_fingerprint = (
+                request_fingerprint(current)
             )
-
-            if not fresh:
-                log.warning(
-                    "No usable fresh URL | attempt=%d",
-                    attempt,
-                )
-
-                continue
-
-            fingerprint = request_fingerprint(
-                fresh
-            )
-
-            if fingerprint in attempted:
-                log.warning(
-                    "Resolver returned a previously "
-                    "failed URL and header combination."
-                )
-
-                current = fresh
-
-                continue
-
-            attempted.add(fingerprint)
-
-            current = fresh
-
-            toolkits.remove_file(dest)
 
             try:
-                log.info(
-                    "Trying refreshed download | "
-                    "attempt=%d host=%s",
-                    attempt,
-                    safe_host(current.get("url")),
-                )
-
-                written = await fetch_with_profiles(
-                    current,
-                    dest,
-                    1,
-                    progress,
-                    direct=True,
-                )
-
-                item.update(current)
-
-                log.info(
-                    "DISKWALA RECOVERY SUCCESSFUL | "
-                    "attempt=%d bytes=%d",
-                    attempt,
-                    written,
-                )
-
-                return written
+                async with asyncio.timeout(
+                    refresh_timeout
+                ):
+                    fresh = (
+                        await refresh_diskwala_item(
+                            current,
+                            resolver,
+                            download,
+                        )
+                    )
 
             except asyncio.CancelledError:
+                toolkits.remove_file(dest)
                 raise
 
-            except recoverable_errors as exc:
+            except TimeoutError:
+                history.append(
+                    "REFRESH_TIMEOUT"
+                )
+
                 log.warning(
-                    "Refreshed download rejected | "
-                    "attempt=%d error=%s",
-                    attempt,
+                    "V10 REFRESH TIMEOUT | "
+                    "attempt=%d",
+                    attempt_number,
+                )
+
+                continue
+
+            except Exception as exc:
+                history.append(
+                    "REFRESH_FAILED"
+                )
+
+                log.warning(
+                    "V10 REFRESH ERROR | "
+                    "attempt=%d type=%s",
+                    attempt_number,
                     type(exc).__name__,
                 )
 
-                toolkits.remove_file(dest)
+                continue
+
+            if not isinstance(fresh, dict):
+                history.append(
+                    "REFRESH_FAILED"
+                )
+
+                log.warning(
+                    "V10 REFRESH EMPTY | "
+                    "attempt=%d",
+                    attempt_number,
+                )
 
                 continue
 
-        # ----------------------------------------------------
-        # Recovery exhausted
-        # ----------------------------------------------------
+            fresh_url = fresh.get("url")
+
+            if not fresh_url:
+                history.append(
+                    "REFRESH_FAILED"
+                )
+
+                continue
+
+            if not valid_download_url(
+                fresh_url,
+                resolver,
+            ):
+                history.append(
+                    "REFRESH_FAILED"
+                )
+
+                continue
+
+            download._check_url(
+                fresh_url
+            )
+
+            fresh_size = safe_size(
+                fresh.get("size")
+            )
+
+            if (
+                original_size
+                and fresh_size
+                and original_size != fresh_size
+            ):
+                history.append(
+                    "SIZE_MISMATCH"
+                )
+
+                log.warning(
+                    "V10 REFRESH SIZE CONFLICT | "
+                    "original=%d refreshed=%d",
+                    original_size,
+                    fresh_size,
+                )
+
+                continue
+
+            if original_size:
+                fresh["size"] = original_size
+
+            if original_name:
+                fresh["name"] = original_name
+
+            fresh_fingerprint = (
+                request_fingerprint(fresh)
+            )
+
+            same_request = (
+                previous_fingerprint
+                == fresh_fingerprint
+            )
+
+            if same_request:
+                if same_request_retried:
+                    log.warning(
+                        "V10 DUPLICATE REQUEST STOP"
+                    )
+
+                    break
+
+                same_request_retried = True
+
+                log.info(
+                    "V10 REFRESH SAME REQUEST | "
+                    "allowing one bounded retry"
+                )
+
+            else:
+                log.info(
+                    "V10 REFRESH NEW REQUEST"
+                )
+
+            current = fresh
+
+            result = await attempt(
+                current,
+                stage=(
+                    f"refresh_{attempt_number}"
+                ),
+                direct=True,
+            )
+
+            if result is not None:
+                log.info(
+                    "V10 RECOVERY SUCCESS | "
+                    "attempt=%d bytes=%d",
+                    attempt_number,
+                    result,
+                )
+
+                return result
+
+
+        # ====================================================
+        # STAGE 4 - Report actual download failure
+        # ====================================================
 
         toolkits.remove_file(dest)
 
-        log.error(
-            "DiskWala download recovery exhausted | "
-            "refresh_attempts=%d",
-            MAX_REFRESH_ATTEMPTS,
-        )
+        if not history:
+            fail("DOWNLOAD_FAILED")
 
-        raise download.DownloadError(
-            "❌ DiskWala download failed.\n\n"
-            "The download server did not provide "
-            "a working file URL after automatic "
-            "recovery.\n\n"
-            "Possible reasons:\n"
-            "• The original file was removed.\n"
-            "• The share link expired.\n"
-            "• The download URL is invalid.\n"
-            "• DiskWala is temporarily unavailable.\n\n"
-            "Please check the original share link "
-            "in your browser and try again."
-        )
+        substantive_errors = [
+            code
+            for code in history
+            if code not in {
+                "REFRESH_FAILED",
+                "REFRESH_TIMEOUT",
+            }
+        ]
+
+        if substantive_errors:
+            final_code = substantive_errors[-1]
+        else:
+            final_code = history[-1]
+
+        fail(final_code)
+
+
+    # ========================================================
+    # Activate Recovery V10
+    # ========================================================
 
     download.fetch = improved_fetch
+
+    log.info("=" * 60)
+
+    log.info(
+        "DISKWALA RECOVERY V10 ACTIVE"
+    )
+
+    log.info(
+        "Verified downloads enabled"
+    )
+
+    log.info(
+        "Fresh URL recovery enabled"
+    )
+
+    log.info(
+        "Specific HTTP error reporting enabled"
+    )
+
+    log.info(
+        "Bounded duplicate URL retry enabled"
+    )
+
+    log.info("=" * 60)
+
 
     download._http_recovery_v6 = True
 
