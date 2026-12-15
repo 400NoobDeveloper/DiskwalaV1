@@ -333,6 +333,131 @@ RUN echo "==================================================" && \
     python -u /app/fix_r15.py
 
 # ============================================================
+# Install Diskwala Browser Recovery V16
+# ============================================================
+
+
+RUN echo "==================================================" && \
+    echo "INSTALLING DISKWALA BROWSER RECOVERY V16" && \
+    echo "==================================================" && \
+    test -f /app/fix_r16.py && \
+    python -u /app/fix_r16.py
+
+
+# ============================================================
+# Verify V16 Python syntax
+# ============================================================
+
+
+RUN python -m py_compile \
+    /app/fix_r16.py \
+    /app/handlers/resolver.py
+
+
+# ============================================================
+# Verify V16 installation
+# ============================================================
+
+
+RUN set -eu; \
+    RESOLVER="/app/handlers/resolver.py"; \
+    for marker in \
+        "DISKWALA_BROWSER_RECOVERY_V16" \
+        "V16 BROWSER RECOVERY ACTIVE" \
+        "V16 FILE METADATA SAVED" \
+        "V16 CONTROL SCAN" \
+        "V16 CLICK SUCCESS" \
+        "V16 CLICK FAILED" \
+        "V16 DOWNLOAD URL ACCEPTED" \
+        "V16 FIRST PARTY HTTP ERROR" \
+        "V16 FINAL SUMMARY"; \
+    do \
+        if ! grep -Fq "$marker" "$RESOLVER"; then \
+            echo "[ERROR] Missing V16 marker: $marker"; \
+            exit 1; \
+        fi; \
+        echo "[OK] Verified: $marker"; \
+    done
+
+
+# ============================================================
+# Verify repeated installation
+# ============================================================
+
+
+RUN python -u /app/fix_r16.py
+
+
+# ============================================================
+# Verify complete resolver
+# ============================================================
+
+
+RUN python - <<'PYTHON'
+import ast
+from pathlib import Path
+
+
+path = Path("/app/handlers/resolver.py")
+
+
+source = path.read_text(encoding="utf-8")
+
+
+tree = ast.parse(source)
+
+
+compile(source, str(path), "exec")
+
+
+functions = {
+    node.name
+    for node in ast.walk(tree)
+    if isinstance(
+        node,
+        (ast.FunctionDef, ast.AsyncFunctionDef)
+    )
+}
+
+
+required = {
+    "v15_click_download",
+    "v15_download_received",
+    "v15_response_received",
+    "v16_allowed_url",
+    "v16_store_candidate",
+    "v16_http_diagnostic",
+    "resolve_with_browser",
+    "process_response",
+    "resolve",
+    "refresh_url",
+}
+
+
+missing = required - functions
+
+
+if missing:
+    raise RuntimeError(
+        "Missing resolver functions: "
+        + ", ".join(sorted(missing))
+    )
+
+
+if source.count(
+    "# DISKWALA_BROWSER_RECOVERY_V16"
+) != 1:
+    raise RuntimeError(
+        "Invalid V16 installation"
+    )
+
+
+print("[OK] V16 browser functions verified")
+print("[OK] V16 syntax verified")
+print("[OK] V16 installation verified")
+PYTHON
+
+# ============================================================
 # Verify patched resolver syntax
 # ============================================================
 
