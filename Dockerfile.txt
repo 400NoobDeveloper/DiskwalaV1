@@ -82,6 +82,40 @@ RUN python -m playwright install --with-deps chromium
 
 COPY . /app/
 
+# ============================================================
+# DISKWALA BROWSER RECOVERY V15
+# ============================================================
+
+RUN test -f /app/fix_r15.py
+
+RUN python -u /app/fix_r15.py
+
+RUN python -m py_compile /app/handlers/resolver.py
+
+RUN grep -Fq \
+    "DISKWALA_BROWSER_RECOVERY_V15" \
+    /app/handlers/resolver.py
+
+RUN grep -Fq \
+    "V15 BROWSER RECOVERY ACTIVE" \
+    /app/handlers/resolver.py
+
+RUN grep -Fq \
+    "V15 DOWNLOAD ACTION" \
+    /app/handlers/resolver.py
+
+RUN grep -Fq \
+    "V15 HTTP ERROR" \
+    /app/handlers/resolver.py
+
+RUN echo "========================================" && \
+    echo "DISKWALA V15 BROWSER RECOVERY INSTALLED" && \
+    echo "Browser context monitoring enabled" && \
+    echo "Dynamic download detection enabled" && \
+    echo "HTTP diagnostics enabled" && \
+    echo "Existing resolver validation preserved" && \
+    echo "========================================"
+
 RUN mkdir -p \
     /app/downloads \
     /app/temp \
