@@ -1,0 +1,61 @@
+# Git
+.git
+.gitignore
+.github
+
+# Python
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Virtual environments
+venv/
+.venv/
+env/
+ENV/
+
+# Local development
+.vscode/
+.idea/
+.DS_Store
+
+# Sensitive configuration
+.env
+.env.*
+*.session
+*.session-journal
+*.pem
+*.key
+credentials.json
+
+# Runtime data
+downloads/
+temp/
+cache/
+logs/
+*.log
+
+# Testing
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Build artifacts
+build/
+dist/
+*.egg-info/
+
+# Resolver backups
+*.before-v15
+*.before-v16
+*.before-v17
+*.before-v18
+*.bak
+*.tmp
+
+# Local browser installations
+ms-playwright/
+.playwright/
