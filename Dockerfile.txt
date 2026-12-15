@@ -3,7 +3,16 @@
 FROM python:3.11-slim-bookworm
 
 # ============================================================
-# DiskwalaV1 - Resolver Recovery V12
+# DiskwalaV1
+# Render Deployment - Browser Recovery V15
+# ============================================================
+
+LABEL maintainer="400NoobDeveloper"
+LABEL application="DiskwalaV1"
+LABEL browser-recovery="V15"
+
+# ============================================================
+# Python and system configuration
 # ============================================================
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -11,32 +20,39 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH=/app \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+    PORT=10000 \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8
 
 # ============================================================
-# Performance configuration
+# DiskWala resolver configuration
 # ============================================================
 
-ENV DW_RESOLVE_TIMEOUT=75 \
+ENV DW_RESOLVE_TIMEOUT=90 \
+    DW_BROWSER_WAIT=35 \
     DW_DATABASE_TIMEOUT=10 \
     DW_QUEUE_TIMEOUT=120 \
-    DW_FIRST_BYTE_TIMEOUT=60 \
     DW_DOWNLOAD_CONNECTIONS=16 \
-    DW_FORCE_MAX_SPEED=1 \
     DW_CONNECT_TIMEOUT=15 \
     DW_READ_TIMEOUT=45 \
     DW_DOWNLOAD_RETRIES=3 \
-    DW_REFRESH_ATTEMPTS=2 \
+    DW_REFRESH_ATTEMPTS=3 \
     DW_PROGRESS_INTERVAL=5 \
-    DW_BROWSER_WAIT=25
+    DW_FIRST_BYTE_TIMEOUT=60
+
+# ============================================================
+# Application directory
+# ============================================================
 
 WORKDIR /app
 
 # ============================================================
-# System dependencies
+# Install system dependencies
 # ============================================================
 
 RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive \
     apt-get install -y --no-install-recommends \
     ffmpeg \
     mediainfo \
@@ -46,824 +62,770 @@ RUN apt-get update && \
     wget \
     gcc \
     g++ \
+    make \
     build-essential \
     libc6-dev \
     libffi-dev \
     libssl-dev \
     libjpeg62-turbo \
+    libjpeg62-turbo-dev \
     zlib1g \
+    zlib1g-dev \
     fonts-liberation \
     fonts-dejavu-core \
+    tini \
+    && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
 # ============================================================
-# Python dependencies
+# Verify Python version
+# ============================================================
+
+RUN python --version && \
+    python -c "import sys; assert sys.version_info >= (3, 11)"
+
+# ============================================================
+# Copy Python requirements
 # ============================================================
 
 COPY requirements.txt /app/requirements.txt
 
-RUN python -m pip install --upgrade pip setuptools wheel
+# ============================================================
+# Install Python build dependencies
+# ============================================================
+
+RUN python -m pip install \
+    --upgrade \
+    pip \
+    setuptools \
+    wheel
+
+# ============================================================
+# Install application requirements
+# ============================================================
 
 RUN python -m pip install \
     --no-cache-dir \
+    --retries 5 \
+    --timeout 120 \
     -r /app/requirements.txt
+
+# ============================================================
+# Verify dependency compatibility
+# ============================================================
 
 RUN python -m pip check
 
 # ============================================================
-# Chromium browser
+# Install Playwright Chromium and browser dependencies
 # ============================================================
 
-RUN python -m playwright install --with-deps chromium
+RUN PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT=120000 \
+    python -m playwright install --with-deps chromium \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
 
 # ============================================================
-# Copy repository
+# Verify important Python imports
+# ============================================================
+
+RUN python - <<'PYTHON'
+import asyncio
+import importlib
+import importlib.metadata
+
+loop = asyncio.new_event_loop()
+asyncio.set_event_loop(loop)
+
+packages = {
+    "aiohttp": "aiohttp",
+    "aiofiles": "aiofiles",
+    "pyrogram": "pyrofork",
+    "tgcrypto": "TgCrypto",
+    "motor": "motor",
+    "pymongo": "pymongo",
+    "playwright": "playwright",
+    "PIL": "Pillow",
+    "hachoir": "hachoir",
+    "pymediainfo": "pymediainfo-pyrofork",
+    "dotenv": "python-dotenv",
+    "dns": "dnspython",
+}
+
+try:
+    for module, package in packages.items():
+        importlib.import_module(module)
+
+        version = importlib.metadata.version(package)
+
+        print(
+            f"[OK] {package} installed: {version}"
+        )
+
+    from playwright.async_api import async_playwright
+
+    print("[OK] Playwright asynchronous interface available")
+    print("[OK] Python dependency verification passed")
+
+finally:
+    loop.close()
+PYTHON
+
+# ============================================================
+# Chromium offline browser verification
+# ============================================================
+
+RUN python - <<'PYTHON'
+import asyncio
+
+from playwright.async_api import async_playwright
+
+
+async def verify_browser():
+    async with async_playwright() as playwright:
+
+        browser = await playwright.chromium.launch(
+            headless=True,
+            args=[
+                "--disable-dev-shm-usage",
+                "--disable-gpu",
+            ],
+        )
+
+        try:
+            context = await browser.new_context(
+                java_script_enabled=True,
+                ignore_https_errors=False,
+            )
+
+            page = await context.new_page()
+
+            await page.set_content(
+                """
+                <!DOCTYPE html>
+                <html>
+                    <head>
+                        <title>DiskwalaV1 V15</title>
+                    </head>
+                    <body>
+                        <button id="download">
+                            Download
+                        </button>
+                        <div id="result"></div>
+                        <script>
+                            document.getElementById("download")
+                            .addEventListener("click", function() {
+                                document.getElementById("result")
+                                .textContent = "SUCCESS";
+                            });
+                        </script>
+                    </body>
+                </html>
+                """
+            )
+
+            title = await page.title()
+
+            if title != "DiskwalaV1 V15":
+                raise RuntimeError(
+                    "Chromium rendering verification failed"
+                )
+
+            button = page.locator("#download")
+
+            if not await button.is_visible():
+                raise RuntimeError(
+                    "Chromium button visibility test failed"
+                )
+
+            await button.click(timeout=5000)
+
+            result = await page.locator(
+                "#result"
+            ).inner_text()
+
+            if result != "SUCCESS":
+                raise RuntimeError(
+                    "Chromium JavaScript interaction failed"
+                )
+
+            print("[OK] Chromium launched successfully")
+            print("[OK] Chromium rendering verified")
+            print("[OK] JavaScript execution verified")
+            print("[OK] Browser button interaction verified")
+
+            await context.close()
+
+        finally:
+            await browser.close()
+
+
+asyncio.run(verify_browser())
+
+print("[OK] Chromium offline test completed")
+PYTHON
+
+# ============================================================
+# Copy repository into Docker image
 # ============================================================
 
 COPY . /app/
 
 # ============================================================
-# DISKWALA BROWSER RECOVERY V15
+# Create required directories
 # ============================================================
-
-RUN test -f /app/fix_r15.py
-
-RUN python -u /app/fix_r15.py
-
-RUN python -m py_compile /app/handlers/resolver.py
-
-RUN grep -Fq \
-    "DISKWALA_BROWSER_RECOVERY_V15" \
-    /app/handlers/resolver.py
-
-RUN grep -Fq \
-    "V15 BROWSER RECOVERY ACTIVE" \
-    /app/handlers/resolver.py
-
-RUN grep -Fq \
-    "V15 DOWNLOAD ACTION" \
-    /app/handlers/resolver.py
-
-RUN grep -Fq \
-    "V15 HTTP ERROR" \
-    /app/handlers/resolver.py
-
-RUN echo "========================================" && \
-    echo "DISKWALA V15 BROWSER RECOVERY INSTALLED" && \
-    echo "Browser context monitoring enabled" && \
-    echo "Dynamic download detection enabled" && \
-    echo "HTTP diagnostics enabled" && \
-    echo "Existing resolver validation preserved" && \
-    echo "========================================"
 
 RUN mkdir -p \
     /app/downloads \
     /app/temp \
     /app/logs
 
-RUN test -f /app/bot.py && \
-    test -f /app/handlers/resolver.py && \
-    test -f /app/handlers/download.py && \
-    test -f /app/handlers/uploader.py && \
-    test -f /app/handlers/toolkits.py && \
-    test -f /app/core/client.py
-
-RUN ffmpeg -version && ffprobe -version
-
 # ============================================================
-# Resolver Recovery V12
+# Verify required application files
 # ============================================================
 
-RUN python - <<'PYTHON'
-
-import ast
-import os
-from pathlib import Path
-
-ROOT = Path("/app")
-RESOLVER = ROOT / "handlers" / "resolver.py"
-
-source = RESOLVER.read_text(encoding="utf-8")
-
-MARKER = "# DISKWALA_RESOLVER_RECOVERY_V12"
-
-print("=" * 60)
-print("INSTALLING DISKWALA RESOLVER RECOVERY V12")
-print("=" * 60)
-
-if MARKER in source:
-    print("V12 already installed")
-    raise SystemExit(0)
-
-if 'VERSION = "11.0"' not in source:
-    raise RuntimeError(
-        "This Dockerfile requires the repository's V11 resolver."
-    )
-
-
-def replace_once(text, old, new):
-    count = text.count(old)
-
-    if count != 1:
-        raise RuntimeError(
-            "Expected exactly one matching section: "
-            + repr(old[:100])
-            + f"; found {count}"
-        )
-
-    return text.replace(old, new, 1)
-
-
-def replace_block(text, start_marker, end_marker, replacement):
-    if text.count(start_marker) != 1:
-        raise RuntimeError(
-            "Missing or duplicate start marker: "
-            + repr(start_marker)
-        )
-
-    start = text.index(start_marker)
-
-    try:
-        end = text.index(end_marker, start)
-    except ValueError:
-        raise RuntimeError(
-            "Missing end marker: "
-            + repr(end_marker)
-        )
-
-    return text[:start] + replacement + text[end:]
-
+RUN set -eu; \
+    for file in \
+        /app/bot.py \
+        /app/requirements.txt \
+        /app/fix_r15.py \
+        /app/core/client.py \
+        /app/handlers/resolver.py \
+        /app/handlers/download.py \
+        /app/handlers/uploader.py \
+        /app/handlers/toolkits.py; \
+    do \
+        if [ ! -f "$file" ]; then \
+            echo "[ERROR] Required file missing: $file"; \
+            exit 1; \
+        fi; \
+        echo "[OK] Found: $file"; \
+    done
 
 # ============================================================
-# 1. Resolver version
+# Verify FFmpeg and MediaInfo
 # ============================================================
 
-source = replace_once(
-    source,
-    'VERSION = "11.0"',
-    'VERSION = "12.0"',
-)
-
-print("[OK] Resolver version updated")
-
+RUN ffmpeg -version > /dev/null && \
+    ffprobe -version > /dev/null && \
+    mediainfo --Version && \
+    echo "[OK] FFmpeg available" && \
+    echo "[OK] FFprobe available" && \
+    echo "[OK] MediaInfo available"
 
 # ============================================================
-# 2. Improve metadata extraction
-# ============================================================
-
-metadata_code = '''
-def _file_nodes(payload):
-    """
-    Recognize explicitly identified file dictionaries
-    and nested dictionaries containing file metadata.
-    """
-
-    seen = set()
-
-    file_keys = (
-        "fileInfo",
-        "file_info",
-        "file",
-        "fileDetails",
-        "file_details",
-    )
-
-    metadata_keys = (
-        "size",
-        "sizeBytes",
-        "size_bytes",
-        "fileSize",
-        "file_size",
-        "fileSizeBytes",
-        "file_size_bytes",
-        "mimeType",
-        "mime_type",
-        "extension",
-        "mime",
-    )
-
-    explicit_url_keys = (
-        "download_url",
-        "downloadUrl",
-        "downloadURL",
-        "download_link",
-        "downloadLink",
-        "direct_download_url",
-        "directDownloadUrl",
-        "direct_url",
-        "directUrl",
-        "direct_link",
-        "directLink",
-        "file_url",
-        "fileUrl",
-        "file_link",
-        "fileLink",
-    )
-
-    for node in _walk(payload):
-
-        for key in file_keys:
-            child = node.get(key)
-
-            if not isinstance(child, dict):
-                continue
-
-            if id(child) in seen:
-                continue
-
-            seen.add(id(child))
-            yield child
-
-        if id(node) in seen:
-            continue
-
-        has_name = any(
-            isinstance(node.get(key), str)
-            and node.get(key).strip()
-            for key in NAME_KEYS
-        )
-
-        has_metadata = any(
-            key in node
-            for key in metadata_keys
-        )
-
-        has_explicit_url = any(
-            isinstance(node.get(key), str)
-            and node.get(key).strip()
-            for key in explicit_url_keys
-        )
-
-        if has_name and has_metadata and has_explicit_url:
-            seen.add(id(node))
-            yield node
-
-        elif (
-            node is payload
-            and has_name
-            and has_metadata
-        ):
-            seen.add(id(node))
-            yield node
-
-
-'''
-
-source = replace_block(
-    source,
-    "def _file_nodes(payload):",
-    "def _file_candidates(payload, share_url=None):",
-    metadata_code,
-)
-
-print("[OK] Nested file metadata recognition updated")
-
-
-# ============================================================
-# 3. Support JSON responses from GET and POST
-# ============================================================
-
-old_method = '''                    if response.request.method != "GET":
-                        if not is_metadata:
-                            return
-'''
-
-new_method = '''                    method = response.request.method.upper()
-
-                    if method not in ("GET", "POST"):
-                        return
-
-                    if method == "POST" and not is_metadata:
-                        if (
-                            "json" not in mime
-                            or resource_type not in ("xhr", "fetch")
-                            or not _host_matches(_safe_host(url))
-                        ):
-                            return
-
-'''
-
-source = replace_once(
-    source,
-    old_method,
-    new_method,
-)
-
-print("[OK] GET and POST JSON handling enabled")
-
-
-# ============================================================
-# 4. Improve metadata diagnostics
-# ============================================================
-
-old_json = '''                        try:
-                            payload = await response.json()
-
-                        except Exception:
-                            return
-'''
-
-new_json = '''                        try:
-                            payload = await response.json()
-
-                        except Exception as exc:
-                            if is_metadata:
-                                log.warning(
-                                    "V12 METADATA JSON ERROR | "
-                                    "status=%d type=%s error=%s",
-                                    status,
-                                    mime,
-                                    type(exc).__name__,
-                                )
-                            return
-
-                        if is_metadata:
-                            log.info(
-                                "V12 METADATA PARSED | "
-                                "status=%d format=%s",
-                                status,
-                                type(payload).__name__,
-                            )
-
-'''
-
-source = replace_once(
-    source,
-    old_json,
-    new_json,
-)
-
-print("[OK] Metadata diagnostics installed")
-
-
-# ============================================================
-# 5. Recognize additional file metadata containers
-# ============================================================
-
-file_check = '''                        if not is_metadata:
-                            has_file_info = any(
-                                any(
-                                    isinstance(node.get(key), dict)
-                                    for key in (
-                                        "fileInfo",
-                                        "file_info",
-                                        "file",
-                                        "fileDetails",
-                                        "file_details",
-                                    )
-                                )
-                                for node in _walk(payload)
-                            )
-
-                            if not has_file_info:
-                                has_file_info = any(
-                                    candidate["field"] in (
-                                        "download_url",
-                                        "downloadUrl",
-                                        "downloadURL",
-                                        "download_link",
-                                        "downloadLink",
-                                        "direct_download_url",
-                                        "directDownloadUrl",
-                                        "direct_url",
-                                        "directUrl",
-                                        "file_url",
-                                        "fileUrl",
-                                    )
-                                    for candidate in candidates
-                                )
-
-                            if not has_file_info:
-                                return
-
-'''
-
-source = replace_block(
-    source,
-    "                        if not is_metadata:\n"
-    "                            has_file_info = any(",
-    "                        for candidate in candidates:",
-    file_check,
-)
-
-print("[OK] File container recognition updated")
-
-
-# ============================================================
-# 6. Report rejected metadata without exposing private data
-# ============================================================
-
-old_candidates = '''                        if not candidates:
-                            return
-'''
-
-new_candidates = '''                        if not candidates:
-                            if is_metadata:
-                                nodes = list(_file_nodes(payload))
-
-                                url_fields = sorted({
-                                    key
-                                    for node in nodes
-                                    for key in DIRECT_URL_KEYS
-                                    if key in node
-                                })
-
-                                log.warning(
-                                    "V12 NO VALID CANDIDATES | "
-                                    "file_nodes=%d url_fields=%s",
-                                    len(nodes),
-                                    ",".join(url_fields) or "none",
-                                )
-
-                            return
-'''
-
-source = replace_once(
-    source,
-    old_candidates,
-    new_candidates,
-)
-
-print("[OK] Candidate diagnostics installed")
-
-
-# ============================================================
-# 7. Browser waiting engine
-# ============================================================
-
-browser_wait = '''
-                loop = asyncio.get_running_loop()
-
-                try:
-                    browser_wait = int(
-                        os.getenv("DW_BROWSER_WAIT", "25")
-                    )
-                except (ValueError, TypeError):
-                    browser_wait = 25
-
-                browser_wait = max(
-                    8,
-                    min(40, browser_wait),
-                )
-
-                deadline = loop.time() + browser_wait
-
-                def has_usable_metadata():
-                    for entry in reversed(captured_temp_info):
-                        candidate = entry.get("candidate") or {}
-                        candidate_url = candidate.get("url")
-
-                        if not candidate_url:
-                            continue
-
-                        if (
-                            candidate_url in failed_urls
-                            and candidate_url not in observed_files
-                        ):
-                            continue
-
-                        if _valid_file_url(
-                            candidate_url,
-                            share_url,
-                        ):
-                            return True
-
-                    return False
-
-                def has_verified_attachment():
-                    for media_url in captured_media_urls:
-                        observed = observed_files.get(media_url)
-
-                        if not observed:
-                            continue
-
-                        if media_url in failed_urls:
-                            continue
-
-                        if not observed.get("attachment"):
-                            continue
-
-                        if not _host_matches(
-                            _safe_host(media_url)
-                        ):
-                            continue
-
-                        if _valid_file_url(
-                            media_url,
-                            share_url,
-                        ):
-                            return True
-
-                    return False
-
-                async def wait_for_file(seconds):
-                    until = min(
-                        deadline,
-                        loop.time() + seconds,
-                    )
-
-                    while loop.time() < until:
-                        if has_usable_metadata():
-                            return True
-
-                        await asyncio.sleep(0.25)
-
-                    return has_usable_metadata()
-
-                log.info(
-                    "V12 BROWSER WAIT START | seconds=%d",
-                    browser_wait,
-                )
-
-                ready = await wait_for_file(3)
-
-                selectors = (
-                    "button:has-text('Download')",
-                    "a:has-text('Download')",
-                    "button:has-text('Watch')",
-                    "button:has-text('Play')",
-                )
-
-                if not ready and not has_verified_attachment():
-
-                    for selector in selectors:
-
-                        if loop.time() >= deadline:
-                            break
-
-                        if has_usable_metadata():
-                            break
-
-                        if has_verified_attachment():
-                            break
-
-                        try:
-                            element = page.locator(
-                                selector
-                            ).first
-
-                            if not await element.is_visible():
-                                continue
-
-                            if not await element.is_enabled():
-                                continue
-
-                            log.info(
-                                "V12 SHARE PAGE ACTION | selector=%s",
-                                selector,
-                            )
-
-                            await element.click(
-                                timeout=2000,
-                            )
-
-                            ready = await wait_for_file(2)
-
-                            if ready:
-                                break
-
-                        except asyncio.CancelledError:
-                            raise
-
-                        except PlaywrightError as exc:
-                            log.info(
-                                "V12 PAGE ACTION SKIPPED | "
-                                "error=%s",
-                                type(exc).__name__,
-                            )
-
-                attachment_seen = None
-
-                while loop.time() < deadline:
-
-                    if has_usable_metadata():
-                        break
-
-                    if has_verified_attachment():
-
-                        if attachment_seen is None:
-                            attachment_seen = loop.time()
-
-                        if loop.time() - attachment_seen >= 3:
-                            break
-
-                    await asyncio.sleep(0.25)
-
-                log.info(
-                    "V12 BROWSER COMPLETE | "
-                    "metadata=%d media=%d rejected=%d "
-                    "statuses=%s",
-                    len(captured_temp_info),
-                    len(captured_media_urls),
-                    len(failed_urls),
-                    metadata_statuses[-10:],
-                )
-
-'''
-
-source = replace_block(
-    source,
-    "                await page.wait_for_timeout(5_000)",
-    "                # Check browser performance resources.",
-    browser_wait,
-)
-
-print("[OK] Browser waiting engine installed")
-
-
-# ============================================================
-# 8. Improve response error visibility
-# ============================================================
-
-source = source.replace(
-    'log.debug(\n'
-    '                        "V11 RESPONSE SKIPPED | error=%s",',
-    'log.warning(\n'
-    '                        "V12 RESPONSE SKIPPED | error=%s",',
-)
-
-# ============================================================
-# 9. Improve generic resolution error
-# ============================================================
-
-old_error = '''                raise ResolveError(
-                    "DiskWala did not return a usable "
-                    "file download URL. Check that the "
-                    "original link still works."
-                )
-'''
-
-new_error = '''                if captured_temp_info:
-                    raise ResolveError(
-                        "DiskWala returned file information, "
-                        "but the download URL was rejected. "
-                        "Please try again later. [R12-03]"
-                    )
-
-                if captured_media_urls:
-                    raise ResolveError(
-                        "DiskWala returned media but no verified "
-                        "downloadable file. [R12-02]"
-                    )
-
-                if metadata_statuses:
-                    raise ResolveError(
-                        "DiskWala returned a response without "
-                        "valid downloadable file information. "
-                        "[R12-01]"
-                    )
-
-                raise ResolveError(
-                    "No DiskWala file metadata was received. "
-                    "Please check the share link and permissions. "
-                    "[R12-00]"
-                )
-'''
-
-source = replace_once(
-    source,
-    old_error,
-    new_error,
-)
-
-print("[OK] Diagnostic error codes installed")
-
-
-# ============================================================
-# 10. Update resolver logging
-# ============================================================
-
-source = source.replace(
-    '"V11 ',
-    '"V12 ',
-)
-
-source = source.rstrip() + "\n\n" + MARKER + "\n"
-
-# ============================================================
-# 11. Validate before saving
-# ============================================================
-
-ast.parse(source, filename=str(RESOLVER))
-
-compile(
-    source,
-    str(RESOLVER),
-    "exec",
-)
-
-temporary = RESOLVER.with_suffix(".py.tmp")
-
-temporary.write_text(
-    source,
-    encoding="utf-8",
-)
-
-os.replace(
-    temporary,
-    RESOLVER,
-)
-
-print("=" * 60)
-print("DISKWALA RESOLVER RECOVERY V12 INSTALLED")
-print("Resolver version: 12.0")
-print("Overall timeout: 75 seconds by default")
-print("Browser waiting: 25 seconds by default")
-print("Nested metadata: enabled")
-print("POST JSON responses: enabled")
-print("URL safety validation: preserved")
-print("Diagnostic errors: enabled")
-print("Python syntax validation: passed")
-print("=" * 60)
-
-PYTHON
-
-# ============================================================
-# Validate installed resolver
-# ============================================================
-
-RUN grep -q \
-    "DISKWALA_RESOLVER_RECOVERY_V12" \
-    /app/handlers/resolver.py
-
-RUN grep -q \
-    "V12 BROWSER COMPLETE" \
-    /app/handlers/resolver.py
-
-# ============================================================
-# Validate Python source files
+# Check original application syntax
 # ============================================================
 
 RUN python -m compileall -q \
     /app/bot.py \
-    /app/handlers \
-    /app/core
+    /app/fix_r15.py \
+    /app/core \
+    /app/handlers
 
 # ============================================================
-# Test Chromium installation
+# IMPORTANT: Install Browser Recovery V15
+# ============================================================
+
+RUN echo "==================================================" && \
+    echo "INSTALLING DISKWALA BROWSER RECOVERY V15" && \
+    echo "==================================================" && \
+    python -u /app/fix_r15.py
+
+# ============================================================
+# Verify patched resolver syntax
+# ============================================================
+
+RUN python -m py_compile \
+    /app/handlers/resolver.py
+
+# ============================================================
+# Verify V15 installation markers
+# ============================================================
+
+RUN set -eu; \
+    RESOLVER="/app/handlers/resolver.py"; \
+    for marker in \
+        "DISKWALA_BROWSER_RECOVERY_V15" \
+        "V15 BROWSER RECOVERY ACTIVE" \
+        "V15 NETWORK RESPONSE" \
+        "V15 HTTP ERROR" \
+        "V15 DOWNLOAD ACTION" \
+        "V15 DOWNLOAD EVENT" \
+        "V15 PAGE REGISTERED" \
+        "V15 METADATA ONLY" \
+        "V15 REQUEST FAILED" \
+        "V15 BROWSER SUMMARY" \
+        "V15 OTHER JSON"; \
+    do \
+        if ! grep -Fq "$marker" "$RESOLVER"; then \
+            echo "[ERROR] Missing V15 marker: $marker"; \
+            exit 1; \
+        fi; \
+        echo "[OK] Verified: $marker"; \
+    done
+
+# ============================================================
+# Verify resolver compatibility and browser integration
 # ============================================================
 
 RUN python - <<'PYTHON'
+import ast
 
-import asyncio
-from playwright.async_api import async_playwright
+from pathlib import Path
 
 
-async def main():
-    async with async_playwright() as playwright:
+resolver_path = Path(
+    "/app/handlers/resolver.py"
+)
 
-        browser = await playwright.chromium.launch(
-            headless=True,
-            args=[
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-            ],
+source = resolver_path.read_text(
+    encoding="utf-8"
+)
+
+tree = ast.parse(
+    source,
+    filename=str(resolver_path),
+)
+
+compile(
+    source,
+    str(resolver_path),
+    "exec",
+)
+
+required_functions = {
+    "_build_item",
+    "_find_url",
+    "_walk",
+    "_is_temp_info_url",
+    "_file_candidates",
+    "_file_nodes",
+    "_find_size",
+    "_valid_file_url",
+    "_normalize_payload",
+    "_decode_json",
+    "_host_matches",
+    "_safe_host",
+    "resolve",
+    "refresh_url",
+    "source_of",
+}
+
+available_functions = {
+    node.name
+    for node in tree.body
+    if isinstance(
+        node,
+        (
+            ast.FunctionDef,
+            ast.AsyncFunctionDef,
+        ),
+    )
+}
+
+missing = required_functions - available_functions
+
+if missing:
+    raise RuntimeError(
+        "Missing resolver functions: "
+        + ", ".join(sorted(missing))
+    )
+
+required_browser_functions = {
+    "resolve_with_browser",
+    "process_response",
+    "on_response",
+    "has_result",
+    "wait_for_result",
+    "v15_allowed_page",
+    "v15_register_page",
+    "v15_download_received",
+    "v15_request_failed",
+    "v15_response_received",
+    "v15_click_download",
+}
+
+all_functions = {
+    node.name
+    for node in ast.walk(tree)
+    if isinstance(
+        node,
+        (
+            ast.FunctionDef,
+            ast.AsyncFunctionDef,
+        ),
+    )
+}
+
+missing_browser_functions = (
+    required_browser_functions - all_functions
+)
+
+if missing_browser_functions:
+    raise RuntimeError(
+        "Missing browser recovery functions: "
+        + ", ".join(
+            sorted(missing_browser_functions)
         )
+    )
 
-        try:
-            page = await browser.new_page()
+classes = {
+    node.name
+    for node in tree.body
+    if isinstance(node, ast.ClassDef)
+}
 
-            await page.set_content(
-                "<html><head>"
-                "<title>DiskWala V12</title>"
-                "</head><body>OK</body></html>"
-            )
+if "DiskwalaResolver" not in classes:
+    raise RuntimeError(
+        "DiskwalaResolver class missing"
+    )
 
-            title = await page.title()
+if "ResolveError" not in classes:
+    raise RuntimeError(
+        "ResolveError class missing"
+    )
 
-            if title != "DiskWala V12":
-                raise RuntimeError(
-                    "Chromium rendering test failed"
-                )
+if source.count(
+    "# DISKWALA_BROWSER_RECOVERY_V15"
+) != 1:
+    raise RuntimeError(
+        "Missing or duplicated V15 installation"
+    )
 
-            print("[OK] Chromium browser working")
-
-        finally:
-            await browser.close()
-
-
-asyncio.run(main())
-
+print("[OK] Resolver syntax verified")
+print("[OK] Resolver interface verified")
+print("[OK] Resolver classes verified")
+print("[OK] V15 browser functions verified")
+print("[OK] Original resolver functions preserved")
+print("[OK] Duplicate installation check passed")
 PYTHON
 
 # ============================================================
-# Cleanup
+# Run offline metadata parser tests
+# No live DiskWala request is made during the build.
 # ============================================================
 
-RUN find /app \
-    -type d \
-    -name "__pycache__" \
-    -prune \
-    -exec rm -rf {} +
+RUN python - <<'PYTHON'
+import ast
+import json
+import logging
+import os
+import re
 
-RUN echo "========================================" && \
-    echo "DISKWALA V12 BUILD COMPLETE" && \
-    echo "========================================"
+from pathlib import Path
+
+from urllib.parse import (
+    urljoin,
+    urlsplit,
+    unquote,
+)
+
+
+path = Path("/app/handlers/resolver.py")
+
+source = path.read_text(
+    encoding="utf-8"
+)
+
+tree = ast.parse(source)
+
+function_names = {
+    "_walk",
+    "_decode_json",
+    "_normalize_payload",
+    "_find_value",
+    "_file_nodes",
+    "_normalize_url",
+    "_file_candidates",
+    "_positive_size",
+    "_find_size",
+}
+
+constant_names = {
+    "DIRECT_URL_KEYS",
+    "EXPLICIT_URL_KEYS",
+    "NAME_KEYS",
+    "SIZE_KEYS",
+    "FILE_CONTAINER_KEYS",
+    "MAX_METADATA_BYTES",
+}
+
+selected_nodes = []
+
+for node in tree.body:
+    if (
+        isinstance(node, ast.FunctionDef)
+        and node.name in function_names
+    ):
+        selected_nodes.append(node)
+
+    elif isinstance(node, ast.Assign):
+        if any(
+            isinstance(target, ast.Name)
+            and target.id in constant_names
+            for target in node.targets
+        ):
+            selected_nodes.append(node)
+
+module = ast.Module(
+    body=selected_nodes,
+    type_ignores=[],
+)
+
+# Synthetic URL validator for isolated parser tests only.
+# Runtime URL validation is not modified.
+
+namespace = {
+    "json": json,
+    "os": os,
+    "re": re,
+    "urljoin": urljoin,
+    "urlsplit": urlsplit,
+    "unquote": unquote,
+    "log": logging.getLogger("resolver-test"),
+    "_valid_file_url": lambda url, share=None: (
+        isinstance(url, str)
+        and url.startswith("https://example.invalid/")
+    ),
+}
+
+exec(
+    compile(
+        module,
+        "<resolver-offline-tests>",
+        "exec",
+    ),
+    namespace,
+)
+
+normalize = namespace["_normalize_payload"]
+
+candidates = namespace["_file_candidates"]
+
+find_size = namespace["_find_size"]
+
+test_url = "https://example.invalid/file.mp4"
+
+# ------------------------------------------------------------
+# Test 1: Standard file metadata
+# ------------------------------------------------------------
+
+payload = {
+    "success": True,
+    "data": {
+        "fileInfo": {
+            "name": "test.mp4",
+            "url": test_url,
+            "size": 123456,
+        },
+    },
+}
+
+result = list(candidates(payload))
+
+assert len(result) == 1
+assert result[0]["url"] == test_url
+assert find_size(payload) == 123456
+
+print("[OK] Standard metadata test passed")
+
+# ------------------------------------------------------------
+# Test 2: Nested file metadata
+# ------------------------------------------------------------
+
+nested = {
+    "data": {
+        "result": {
+            "fileDetails": {
+                "fileName": "nested.mp4",
+                "downloadUrl": test_url,
+                "fileSize": "123456",
+            },
+        },
+    },
+}
+
+result = list(candidates(nested))
+
+assert len(result) == 1
+assert result[0]["url"] == test_url
+
+print("[OK] Nested metadata test passed")
+
+# ------------------------------------------------------------
+# Test 3: JSON-encoded metadata
+# ------------------------------------------------------------
+
+encoded = {
+    "data": json.dumps(payload),
+}
+
+result = list(
+    candidates(normalize(encoded))
+)
+
+assert len(result) == 1
+assert result[0]["url"] == test_url
+
+print("[OK] Encoded JSON test passed")
+
+# ------------------------------------------------------------
+# Test 4: Relative URL
+# ------------------------------------------------------------
+
+relative = {
+    "fileInfo": {
+        "name": "relative.mp4",
+        "url": "/file.mp4",
+    },
+}
+
+result = list(
+    candidates(
+        relative,
+        base_url="https://example.invalid/api/info",
+    )
+)
+
+assert len(result) == 1
+assert result[0]["url"] == test_url
+
+print("[OK] Relative URL test passed")
+
+# ------------------------------------------------------------
+# Test 5: Unrelated advertisement JSON
+# ------------------------------------------------------------
+
+unrelated = {
+    "advertisement": {
+        "url": test_url,
+    },
+}
+
+assert not list(candidates(unrelated))
+
+print("[OK] Unrelated JSON rejection passed")
+
+# ------------------------------------------------------------
+# Test 6: Metadata-only response matching reported R13-05
+# ------------------------------------------------------------
+
+metadata_only = {
+    "fileInfo": {
+        "_id": "offline-test-file",
+        "extension": "mp4",
+        "name": "sample.mp4",
+        "size": 123456,
+        "type": "video",
+    },
+    "uploader": {},
+}
+
+assert not list(candidates(metadata_only))
+
+assert find_size(metadata_only) == 123456
+
+print("[OK] Metadata-only response handled correctly")
+print("[OK] Missing download URL not fabricated")
+
+# ------------------------------------------------------------
+# Test 7: Signed URL preservation
+# ------------------------------------------------------------
+
+signed_url = (
+    "https://example.invalid/file.mp4"
+    "?signature=test123&expires=9999999999"
+)
+
+signed_payload = {
+    "fileInfo": {
+        "name": "signed.mp4",
+        "downloadUrl": signed_url,
+        "size": 123456,
+    },
+}
+
+result = list(candidates(signed_payload))
+
+assert len(result) == 1
+
+assert result[0]["url"] == signed_url
+
+print("[OK] Signed URL preservation test passed")
+
+print("=" * 60)
+print("DISKWALA OFFLINE PARSER TESTS PASSED")
+print("=" * 60)
+PYTHON
+
+# ============================================================
+# Verify repeated installer execution is safe
+# ============================================================
+
+RUN python -u /app/fix_r15.py && \
+    python -m py_compile /app/handlers/resolver.py
+
+# ============================================================
+# Final application compilation
+# ============================================================
+
+RUN python -m compileall -q \
+    /app/bot.py \
+    /app/core \
+    /app/handlers
+
+# ============================================================
+# Remove temporary build files
+# ============================================================
+
+RUN rm -f \
+    /app/handlers/resolver.py.before-v15 \
+    /app/handlers/resolver.py.v13.bak \
+    && find /app -type d \
+    -name "__pycache__" \
+    -prune -exec rm -rf '{}' +
+
+# ============================================================
+# Final build verification
+# ============================================================
+
+RUN echo "==================================================" && \
+    echo "DISKWALA V15 BUILD COMPLETE" && \
+    echo "==================================================" && \
+    echo "[OK] Python 3.11 verified" && \
+    echo "[OK] Python dependencies verified" && \
+    echo "[OK] FFmpeg verified" && \
+    echo "[OK] FFprobe verified" && \
+    echo "[OK] MediaInfo verified" && \
+    echo "[OK] Playwright installed" && \
+    echo "[OK] Chromium rendering verified" && \
+    echo "[OK] Browser interaction verified" && \
+    echo "[OK] V15 recovery installed" && \
+    echo "[OK] Browser context monitoring installed" && \
+    echo "[OK] Dynamic download detection installed" && \
+    echo "[OK] HTTP diagnostics installed" && \
+    echo "[OK] Resolver compatibility verified" && \
+    echo "[OK] Offline parser tests passed" && \
+    echo "[OK] Application syntax verified" && \
+    echo "==================================================" && \
+    echo "DISKWALAV1 READY FOR RENDER DEPLOYMENT" && \
+    echo "=================================================="
+
+# ============================================================
+# Render web service port
+# ============================================================
+
+EXPOSE 10000
+
+# ============================================================
+# Process management
+# ============================================================
+
+ENTRYPOINT ["/usr/bin/tini", "--"]
 
 # ============================================================
 # Start Telegram bot
 # ============================================================
-
-EXPOSE 10000
 
 CMD ["python", "-u", "/app/bot.py"]
